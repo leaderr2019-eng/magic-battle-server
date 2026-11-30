@@ -1,0 +1,43 @@
+-- Heroes of Astoria — Magic Battle: таблицы Supabase.
+-- Выполните целиком в Supabase → SQL Editor. Скрипт безопасно запускать повторно (IF NOT EXISTS).
+-- Уже существующие у вас таблицы clans / profiles / clan_meta сохраняются как есть.
+
+create table if not exists public.profiles (
+  id          text primary key,
+  data        jsonb       not null default '{}'::jsonb,   -- профиль игрока (имя, сила, уровень, герои)
+  updated_at  timestamptz not null default now()
+);
+
+create table if not exists public.clans (
+  id          text primary key,
+  data        jsonb       not null default '{}'::jsonb,   -- клан целиком (участники, заявки, босс, постройки)
+  updated_at  timestamptz not null default now()
+);
+
+-- Облачные сохранения прогресса (новая таблица)
+create table if not exists public.saves (
+  id          text primary key,                            -- playerId
+  key_hash    text        not null,                        -- sha256 секретного ключа игрока (сам ключ на сервере не хранится)
+  score       integer     not null default 0,              -- «счёт прогресса» — защита от затирания сохранения менее продвинутым
+  rev         integer     not null default 1,              -- номер ревизии
+  data        jsonb       not null,                        -- сохранение игры
+  updated_at  timestamptz not null default now()
+);
+
+-- Устаревшая таблица (читается только для миграции названий/гербов кланов)
+create table if not exists public.clan_meta (
+  id      text primary key,
+  name    text,
+  emblem  jsonb
+);
+
+create index if not exists clans_updated_idx    on public.clans    (updated_at desc);
+create index if not exists profiles_updated_idx on public.profiles (updated_at desc);
+
+-- ВАЖНО про доступ.
+-- Сервер ходит в Supabase ключом service_role: он обходит RLS, политики не нужны.
+-- Чтобы никто не мог читать/писать таблицы напрямую через публичный ключ anon, включаем RLS и НЕ создаём политик:
+alter table public.profiles   enable row level security;
+alter table public.clans      enable row level security;
+alter table public.saves      enable row level security;
+alter table public.clan_meta  enable row level security;

@@ -1,0 +1,486 @@
+/**
+ * Хранилище: состояние в памяти + надёжная запись в Supabase (или в файл, если Supabase не настроен).
+ *
+ * Принципы:
+ *  1. Сервер НЕ принимает запросы, пока данные не загружены (ready=false → 503). Раньше загрузка шла в фоне:
+ *     запрос, пришедший в первые секунды, создавал «пустой» клан и затирал настоящий в базе.
+ *  2. Запись — write-behind: изменённые записи копятся в dirty-наборах и сбрасываются пачкой раз в ~1.5 с.
+ *     При сбое остаются в dirty и повторяются с нарастающей паузой; при SIGTERM — финальный сброс.
+ *     (Раньше при каждом сохранении перезаписывались ВСЕ кланы.)
+ *  3. Облачные сохранения пишутся «сквозным» способом: клиент получает ok только после записи в БД.
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const sb = require('./supabase');
+
+/* ---------- Константы (совпадают с клиентом: core.js) ---------- */
+const SHARED_CLAN = 'global_astoria_clan';
+const BOSS_MAX_HP = 5000000;
+const BOSS_LVL = 10;
+const CLAN_ID_RE = /^[A-Za-z0-9_\-]{1,48}$/;
+const PLAYER_ID_RE = /^[A-Za-z0-9_.:\-@]{2,64}$/;
+const BANNED_ID_RE = /^(bot_|npc_|test_|fake_|dummy_)/i;
+const BANNED_NAME_RE = /^(bot|npc|test|admin|null|undefined|guest|гость)$/i;
+const CLAN_NAME_RE = /^[A-Za-zА-Яа-яЁё +\-]+$/;
+const MAX_CLANS = +process.env.MAX_CLANS || 5000;
+const MAX_PLAYERS = +process.env.MAX_PLAYERS || 200000;
+const SNAPSHOT_MEMBERS = 50;
+const MAX_SAVE_BYTES = 400 * 1024;
+const clanMaxMembers = lvl => Math.max(10, 10 + (lvl - 1)) + (lvl >= 10 ? 1 : 0);   // MB.clanMaxMembers
+
+/* ---------- Данные ---------- */
+const players = new Map();      // id -> профиль (+ keyHash, named)
+const clans = new Map();        // id -> клан
+const memberOf = new Map();     // playerId -> clanId (кроме общего системного клана)
+const saveMeta = new Map();     // playerId -> { keyHash, score, rev, updatedAt }
+const txSeen = new Map();       // txId -> ts (антидубль наград; в памяти)
+
+const dirty = { players: new Set(), clans: new Set(), deletedClans: new Set() };
+let ready = false;
+let savesEnabled = true;
+let loadError = null;
+let flushTimer = null, flushing = false, retryDelay = 0;
+const stat = { loadedAt: 0, flushes: 0, lastFlushAt: 0, lastFlushError: null, backend: sb.enabled ? 'supabase' : 'file' };
+
+/* ---------- Утилиты ---------- */
+function cleanText(raw, max, fallback) {
+  let s = String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f<>&"'`]/g, '').replace(/\s+/g, ' ').trim();
+  s = s.slice(0, max || 24);
+  return s || (fallback || '');
+}
+const clampInt = (v, min, max, dflt) => { const n = Math.round(+v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : dflt; };
+const hashKey = key => crypto.createHash('sha256').update(String(key)).digest('hex');
+function sameHash(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try { return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex')); } catch (e) { return false; }
+}
+function mondayKey(d) {
+  const x = new Date(d || Date.now());
+  const day = x.getUTCDay();
+  x.setUTCDate(x.getUTCDate() + (day === 0 ? -6 : 1 - day));
+  x.setUTCHours(0, 0, 0, 0);
+  return x.toISOString().slice(0, 10);
+}
+const validClanId = id => typeof id === 'string' && CLAN_ID_RE.test(id);
+const validPlayerId = id => typeof id === 'string' && PLAYER_ID_RE.test(id) && !BANNED_ID_RE.test(id);
+function httpError(status, code, extra) { const e = new Error(code); e.status = status; e.code = code; e.extra = extra || null; return e; }
+
+/* ---------- Файловый бэкенд (локальная разработка / тесты, когда Supabase не настроен) ---------- */
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const FILE = path.join(DATA_DIR, 'store.json');
+let fileDb = null;
+function fileLoad() {
+  if (fileDb) return fileDb;
+  try { fileDb = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { fileDb = {}; }
+  ['profiles', 'clans', 'saves', 'clan_meta'].forEach(t => { fileDb[t] = fileDb[t] || {}; });
+  return fileDb;
+}
+function fileSave() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(fileDb), 'utf8');
+  fs.renameSync(tmp, FILE);
+}
+const backend = sb.enabled ? sb : {
+  async upsert(table, rows) { const db = fileLoad(); rows.forEach(r => { db[table][r.id] = Object.assign({}, db[table][r.id] || {}, r); }); fileSave(); },
+  async selectAll(table, cols) {
+    const db = fileLoad(); const want = cols && cols !== '*' ? cols.split(',').map(s => s.trim()) : null;
+    return Object.values(db[table]).map(r => { if (!want) return r; const o = {}; want.forEach(k => { o[k] = r[k]; }); return o; });
+  },
+  async selectOne(table, id, cols) { const r = fileLoad()[table][id]; if (!r) return null; if (!cols || cols === '*') return r; const o = {}; cols.split(',').forEach(k => { o[k.trim()] = r[k.trim()]; }); return o; },
+  async remove(table, id) { const db = fileLoad(); delete db[table][id]; fileSave(); }
+};
+
+/* ---------- Нормализация записей (в т.ч. устаревших из прежней версии) ---------- */
+function newClan(id, name) {
+  return {
+    id, name: name || id, emblem: null, desc: '', icon: 'axes_red',
+    recruit: 'free', lvl: 1, exp: 0, pts: 0,
+    bossHp: BOSS_MAX_HP, bossLvl: BOSS_LVL, bossWeek: mondayKey(), bossDefeatedThisWeek: false,
+    actPts: 0, actClaimed: {}, builds: {}, members: [], applicants: [],
+    bossRewards: [], bossKillSeq: 0, mvpPending: null,
+    system: id === SHARED_CLAN, createdAt: Date.now(), updatedAt: Date.now()
+  };
+}
+function normalizeClan(raw) {
+  if (!raw || !raw.id) return null;
+  const c = Object.assign(newClan(raw.id, raw.name), raw);
+  c.members = (Array.isArray(c.members) ? c.members : []).filter(m => m && m.id).map(m => ({
+    id: String(m.id), name: cleanText(m.name, 24, 'Игрок'), role: ['leader', 'officer', 'member'].indexOf(m.role) >= 0 ? m.role : 'member',
+    contrib: +m.contrib || 0, bossDmg: +m.bossDmg || 0, power: +m.power || 0, joinedAt: m.joinedAt || 0
+  }));
+  c.applicants = Array.isArray(c.applicants) ? c.applicants.filter(a => a && a.id).slice(-50) : [];
+  c.actClaimed = c.actClaimed && typeof c.actClaimed === 'object' ? c.actClaimed : {};
+  c.builds = c.builds && typeof c.builds === 'object' ? c.builds : {};
+  c.system = c.id === SHARED_CLAN;
+  c.name = cleanText(c.name, 20, c.id);
+  return c;
+}
+function reindexMembers() {
+  memberOf.clear();
+  for (const c of clans.values()) if (!c.system) c.members.forEach(m => { if (!memberOf.has(m.id)) memberOf.set(m.id, c.id); });
+}
+
+/* ---------- Загрузка ---------- */
+async function init() {
+  const t0 = Date.now();
+  const prof = await backend.selectAll('profiles', 'id,data');
+  const cl = await backend.selectAll('clans', 'id,data');
+  let meta = [];
+  try { meta = await backend.selectAll('clan_meta', 'id,name,emblem'); } catch (e) { /* таблицы может не быть — не критично */ }
+  let saves = [];
+  try { saves = await backend.selectAll('saves', 'id,key_hash,score,rev,updated_at'); savesEnabled = true; }
+  catch (e) {
+    // таблицы saves ещё нет (не выполнен schema.sql): рейтинг и кланы работают, облачные сохранения отвечают 503 с понятной причиной
+    if (/HTTP 404|PGRST205|does not exist/.test(e.message)) { savesEnabled = false; console.warn('[store] таблица saves недоступна — облачные сохранения отключены. Выполните schema.sql в Supabase. (' + e.message.slice(0, 120) + ')'); }
+    else throw e;
+  }
+
+  players.clear(); clans.clear(); saveMeta.clear();
+  // Строки, записанные прежней версией сервера (data = {name, power, level, avatar, unlocked, heroLevels, verified, ts}):
+  // приводим к текущему формату, чтобы существующие игроки не пропали из рейтинга и их имена прошли очистку от HTML.
+  prof.forEach(r => {
+    if (!r || !r.id || !r.data) return;
+    const d = r.data, nm = cleanText(d.name, 24, '');
+    players.set(r.id, Object.assign({}, d, {
+      id: r.id, name: nm || 'Игрок', named: !!nm, power: clampInt(d.power, 0, 1e9, 0), level: clampInt(d.level, 1, 1e6, 1),
+      avatar: cleanText(d.avatar, 32, 'viking'), unlocked: Array.isArray(d.unlocked) ? d.unlocked : ['viking'], heroLevels: d.heroLevels && typeof d.heroLevels === 'object' ? d.heroLevels : {},
+      updatedAt: d.updatedAt || d.ts || Date.now()
+    }));
+  });
+  cl.forEach(r => { const c = normalizeClan(Object.assign({}, r.data || {}, { id: r.id })); if (c) clans.set(c.id, c); });
+  meta.forEach(m => {   // миграция: название/герб из clan_meta, если в самом клане их нет
+    const c = clans.get(m.id); if (!c) return;
+    if (m.name && (!c.name || c.name === c.id || /^clan_/.test(c.name))) c.name = cleanText(m.name, 20, c.name);
+    if (m.emblem && !c.emblem) c.emblem = m.emblem;
+  });
+  saves.forEach(r => saveMeta.set(r.id, { keyHash: r.key_hash, score: r.score || 0, rev: r.rev || 1, updatedAt: Date.parse(r.updated_at) || 0 }));
+  if (!clans.has(SHARED_CLAN)) clans.set(SHARED_CLAN, newClan(SHARED_CLAN, 'Astoria'));
+  reindexMembers();
+  ready = true; loadError = null; stat.loadedAt = Date.now();
+  console.log('[store] loaded (' + stat.backend + '): players=' + players.size + ' clans=' + clans.size + ' saves=' + saveMeta.size + ' in ' + (Date.now() - t0) + 'ms');
+}
+/** Загрузка с повторами: пока не удалась — сервер отвечает 503, а не работает с пустыми данными. */
+async function start() {
+  for (let attempt = 1; ; attempt++) {
+    try { await init(); return; } catch (e) {
+      loadError = e.message;
+      console.error('[store] load failed (attempt ' + attempt + '): ' + e.message);
+      await new Promise(r => setTimeout(r, Math.min(30000, 2000 * attempt)));
+    }
+  }
+}
+
+/* ---------- Запись (write-behind) ---------- */
+function schedule(delay) {
+  if (flushTimer || !ready) return;
+  flushTimer = setTimeout(() => { flushTimer = null; flush(); }, delay == null ? 1500 : delay);
+}
+const touchPlayer = id => { dirty.players.add(id); schedule(); };
+const touchClan = id => { const c = clans.get(id); if (c) c.updatedAt = Date.now(); dirty.clans.add(id); schedule(); };
+
+async function flush() {
+  if (flushing || !ready) return;
+  flushing = true;
+  const pl = [...dirty.players], cl = [...dirty.clans], del = [...dirty.deletedClans];
+  dirty.players.clear(); dirty.clans.clear(); dirty.deletedClans.clear();
+  let failed = false;
+  try {
+    if (pl.length) {
+      const rows = pl.map(id => players.get(id)).filter(Boolean).map(p => ({ id: p.id, data: p, updated_at: new Date(p.updatedAt || Date.now()).toISOString() }));
+      try { await backend.upsert('profiles', rows); } catch (e) { pl.forEach(id => dirty.players.add(id)); failed = e; }
+    }
+    if (cl.length) {
+      const rows = cl.map(id => clans.get(id)).filter(Boolean).map(c => ({ id: c.id, data: c, updated_at: new Date(c.updatedAt || Date.now()).toISOString() }));
+      try { await backend.upsert('clans', rows); } catch (e) { cl.forEach(id => dirty.clans.add(id)); failed = e; }
+    }
+    for (const id of del) {
+      try { await backend.remove('clans', id); try { await backend.remove('clan_meta', id); } catch (e) { /* */ } } catch (e) { dirty.deletedClans.add(id); failed = e; }
+    }
+  } finally { flushing = false; }
+  if (failed) {
+    stat.lastFlushError = failed.message || String(failed);
+    retryDelay = Math.min(60000, retryDelay ? retryDelay * 2 : 3000);
+    console.error('[store] flush failed, retry in ' + retryDelay + 'ms: ' + stat.lastFlushError);
+    schedule(retryDelay);
+  } else {
+    retryDelay = 0; stat.flushes++; stat.lastFlushAt = Date.now(); stat.lastFlushError = null;
+    if (dirty.players.size || dirty.clans.size || dirty.deletedClans.size) schedule();
+  }
+}
+/** Финальный сброс при остановке контейнера (Render шлёт SIGTERM при деплое/перезапуске). */
+async function shutdown(timeoutMs) {
+  if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+  await Promise.race([
+    (async () => { for (let i = 0; i < 3 && (dirty.players.size || dirty.clans.size || dirty.deletedClans.size); i++) await flush(); })(),
+    new Promise(r => setTimeout(r, timeoutMs || 8000))
+  ]);
+}
+
+/* ---------- Игроки и авторизация ---------- */
+/** Идентификация по секретному ключу клиента (TOFU: ключ закрепляется за id при первом обращении).
+ *  Без этого любой, кто видит id в рейтинге, мог бы писать от чужого имени (кик из клана, подмена рейтинга). */
+function authPlayer(playerId, key) {
+  if (!validPlayerId(playerId)) return { ok: false, status: 400, code: 'bad_player_id' };
+  const p = players.get(playerId);
+  const bound = p && p.keyHash;
+  const h = key ? hashKey(key) : null;
+  if (bound) {
+    if (!h) return { ok: false, status: 403, code: 'auth_required' };
+    return sameHash(bound, h) ? { ok: true, bound: true } : { ok: false, status: 403, code: 'bad_key' };
+  }
+  return { ok: true, bound: false, bindHash: h };
+}
+function requireAuth(playerId, key) {
+  const a = authPlayer(playerId, key);
+  if (!a.ok) throw httpError(a.status, a.code);
+  if (!a.bound && a.bindHash) {            // привязываем ключ к id (создаём «скрытую» запись, пока не пришёл профиль)
+    let p = players.get(playerId);
+    if (!p) {
+      if (players.size >= MAX_PLAYERS) throw httpError(429, 'player_limit');
+      p = { id: playerId, name: 'Игрок', power: 0, level: 1, avatar: 'viking', unlocked: ['viking'], heroLevels: {}, verified: false, named: false, updatedAt: Date.now() };
+      players.set(playerId, p);
+    }
+    p.keyHash = a.bindHash; touchPlayer(playerId);
+  }
+  return a;
+}
+/** Привилегированные действия: ключ обязателен (нельзя действовать «без ключа» за привязанного игрока и за непривязанного). */
+function requireStrongAuth(playerId, key) {
+  const a = requireAuth(playerId, key);
+  if (!key) throw httpError(403, 'auth_required');
+  return a;
+}
+
+function upsertPlayer(p) {
+  if (!p || !validPlayerId(String(p.id || ''))) return null;
+  const id = String(p.id);
+  let prev = players.get(id);
+  if (!prev && players.size >= MAX_PLAYERS) throw httpError(429, 'player_limit');
+  prev = prev || {};
+  let name = cleanText(p.name, 24, '');
+  if (!name || BANNED_NAME_RE.test(name)) name = prev.name && prev.named ? prev.name : 'Игрок';
+  const heroLevels = {};
+  const src = p.heroLevels && typeof p.heroLevels === 'object' ? p.heroLevels : (prev.heroLevels || {});
+  Object.keys(src).slice(0, 24).forEach(k => { const v = Math.floor(+src[k]); const kk = cleanText(k, 24, ''); if (kk && v >= 1 && v <= 999) heroLevels[kk] = v; });
+  const row = {
+    id, name,
+    power: clampInt(p.power != null ? p.power : prev.power, 0, 1e9, prev.power || 0),
+    level: clampInt(p.level != null ? p.level : prev.level, 1, 1e6, prev.level || 1),
+    avatar: cleanText(p.avatar, 32, prev.avatar || 'viking'),
+    unlocked: Array.isArray(p.unlocked) ? p.unlocked.slice(0, 24).map(x => cleanText(x, 24, '')).filter(Boolean) : (prev.unlocked || ['viking']),
+    heroLevels,
+    verified: p.verified === true || prev.verified === true,
+    named: true,
+    keyHash: prev.keyHash,
+    updatedAt: Date.now()
+  };
+  players.set(id, row);
+  touchPlayer(id);
+  // обновляем строку игрока в его клане (имя/сила в списке участников)
+  const cid = memberOf.get(id);
+  const c = cid && clans.get(cid);
+  const m = c && c.members.find(x => x.id === id);
+  if (m) { m.name = row.name; m.power = row.power; touchClan(c.id); }
+  return row;
+}
+const publicProfile = p => p && { id: p.id, name: p.name, power: p.power, level: p.level, avatar: p.avatar || 'viking', unlocked: p.unlocked || ['viking'], heroLevels: p.heroLevels || {}, verified: !!p.verified, ts: p.updatedAt };
+const getPlayer = id => publicProfile(players.get(String(id || '')));
+
+/** Рейтинг. Гости (plr_*) ТЕПЕРЬ тоже в списке: идентификатор площадки может быть недоступен (песочница, SDK не распознан),
+ *  и тогда исключение гостей оставляло каждому игроку рейтинг из одного себя. */
+function getRating(by, limit) {
+  const key = by === 'level' ? 'level' : 'power';
+  const list = [...players.values()].filter(p => p.named && p.name && !BANNED_ID_RE.test(p.id))
+    .sort((a, b) => (b[key] || 0) - (a[key] || 0) || (b.power || 0) - (a.power || 0) || (a.id < b.id ? -1 : 1))
+    .slice(0, Math.min(100, limit || 50));
+  return list.map((p, i) => Object.assign({ rank: i + 1 }, publicProfile(p), { ts: undefined, verified: undefined }));
+}
+
+/* ---------- Кланы ---------- */
+function getClan(id) {
+  if (!validClanId(id)) return null;
+  return clans.get(id) || null;
+}
+function nameTaken(name, exceptId) {
+  const n = name.toLowerCase();
+  for (const c of clans.values()) if (!c.system && c.id !== exceptId && c.members.length && c.name.toLowerCase() === n) return true;
+  return false;
+}
+function createClan(id, fields) {
+  if (!validClanId(id)) throw httpError(400, 'bad_clan_id');
+  if (clans.size >= MAX_CLANS) throw httpError(429, 'clan_limit');
+  const c = newClan(id, fields.name);
+  c.name = fields.name;
+  if (fields.emblem && typeof fields.emblem === 'object' && JSON.stringify(fields.emblem).length <= 2048) c.emblem = fields.emblem;
+  c.desc = cleanText(fields.desc, 200, '');
+  c.icon = cleanText(fields.icon, 32, 'axes_red');
+  if (['free', 'apply', 'closed'].indexOf(fields.recruit) >= 0) c.recruit = fields.recruit;
+  clans.set(id, c);
+  touchClan(id);
+  return c;
+}
+function addMember(clan, player, role) {
+  let m = clan.members.find(x => x.id === player.id);
+  if (!m) {
+    m = { id: player.id, name: cleanText(player.name, 24, 'Игрок'), role: role || 'member', contrib: 0, bossDmg: 0, power: clampInt(player.power, 0, 1e9, 0), joinedAt: Date.now() };
+    clan.members.push(m);
+  } else {
+    if (player.name) m.name = cleanText(player.name, 24, m.name);
+    if (player.power != null) m.power = clampInt(player.power, 0, 1e9, m.power || 0);
+  }
+  if (!clan.system) memberOf.set(player.id, clan.id);
+  clan.applicants = clan.applicants.filter(a => a.id !== player.id);
+  touchClan(clan.id);
+  return m;
+}
+function deleteClan(clan) {
+  clan.members.forEach(m => { if (memberOf.get(m.id) === clan.id) memberOf.delete(m.id); });
+  clans.delete(clan.id);
+  dirty.clans.delete(clan.id);
+  dirty.deletedClans.add(clan.id);
+  schedule();
+}
+/** Убирает игрока из клана. Если ушёл лидер — лидерство получает офицер/самый активный; пустой клан удаляется. */
+function removeMember(clan, playerId) {
+  const idx = clan.members.findIndex(m => m.id === playerId);
+  if (idx < 0) return { removed: false };
+  const was = clan.members[idx];
+  clan.members.splice(idx, 1);
+  if (memberOf.get(playerId) === clan.id) memberOf.delete(playerId);
+  if (!clan.system && clan.members.length === 0) { deleteClan(clan); return { removed: true, deleted: true, was }; }
+  if (!clan.system && was.role === 'leader' && !clan.members.some(m => m.role === 'leader')) {
+    const next = clan.members.slice().sort((a, b) => (b.role === 'officer') - (a.role === 'officer') || (b.contrib || 0) - (a.contrib || 0))[0];
+    if (next) next.role = 'leader';
+  }
+  touchClan(clan.id);
+  return { removed: true, was };
+}
+/** Один игрок — один клан: при вступлении в новый выходим из прежнего. */
+function leaveOthers(playerId, exceptClanId) {
+  const cid = memberOf.get(playerId);
+  if (cid && cid !== exceptClanId) { const c = clans.get(cid); if (c) removeMember(c, playerId); else memberOf.delete(playerId); }
+}
+const roleOf = (clan, playerId) => { const m = clan.members.find(x => x.id === playerId); return m ? m.role : null; };
+function requireRole(clan, playerId, allowed) {
+  const r = roleOf(clan, playerId);
+  if (!r) throw httpError(403, 'not_member');
+  if (allowed.indexOf(r) < 0) throw httpError(403, 'forbidden');
+  return r;
+}
+
+/** Недельный сброс: босс, очки активности, сундуки, MVP прошлой недели. */
+function tickWeek(clan) {
+  const wk = mondayKey();
+  if (clan.bossWeek === wk) return false;
+  let top = null;
+  clan.members.forEach(m => { const d = m.bossDmg || 0; if (d > 0 && (!top || d > top.dmg)) top = { id: m.id, name: m.name, dmg: d }; });
+  if (top) clan.mvpPending = { playerId: top.id, name: top.name, dmg: top.dmg, week: clan.bossWeek, at: Date.now() };
+  clan.members.forEach(m => { m.bossDmg = 0; });
+  clan.bossWeek = wk; clan.bossHp = BOSS_MAX_HP; clan.bossLvl = BOSS_LVL; clan.bossDefeatedThisWeek = false;
+  clan.actPts = 0; clan.actClaimed = {};
+  touchClan(clan.id);
+  return true;
+}
+function addClanExp(clan, amount) {
+  clan.exp = (clan.exp || 0) + (amount || 0);
+  while (clan.lvl < 20 && clan.exp >= 80 * clan.lvl) { clan.exp -= 80 * clan.lvl; clan.lvl++; clan.pts = (clan.pts || 0) + 1; }
+}
+
+/** Представление клана для клиента.
+ *  viewerId → добавляются personal-поля (actClaimed как МАССИВ — именно его ждёт клиент; заявки — только лидеру/офицеру).
+ *  Без viewerId (рассылка по WebSocket) этих ключей нет совсем: клиент не затирает свои локальные данные пустыми. */
+function publicClan(clan, viewerId) {
+  const rank = m => (m.role === 'leader' ? 3e12 : m.role === 'officer' ? 2e12 : 0) + (m.bossDmg || 0) * 1e3 + (m.contrib || 0);
+  let members = clan.members.slice().sort((a, b) => rank(b) - rank(a));
+  if (members.length > SNAPSHOT_MEMBERS) {
+    const top = members.slice(0, SNAPSHOT_MEMBERS);
+    const me = viewerId && members.find(m => m.id === viewerId);
+    if (me && top.indexOf(me) < 0) top.push(me);
+    members = top;
+  }
+  const out = {
+    id: clan.id, name: clan.name, desc: clan.desc || '', icon: clan.icon || 'axes_red', emblem: clan.emblem || undefined,
+    lvl: clan.lvl, exp: clan.exp, pts: clan.pts || 0,
+    bossHp: clan.bossHp, bossLvl: clan.bossLvl, bossWeek: clan.bossWeek, bossDefeatedThisWeek: !!clan.bossDefeatedThisWeek,
+    recruit: clan.recruit || 'free', actPts: clan.actPts || 0, builds: clan.builds || {},
+    membersTotal: clan.members.length, maxMembers: clanMaxMembers(clan.lvl),
+    members: members.map(m => ({ id: m.id, name: m.name, role: m.role || 'member', contrib: m.contrib || 0, bossDmg: m.bossDmg || 0, power: m.power || 0 })),
+    bossRewards: clan.bossRewards || [], mvpPending: clan.mvpPending || null, updatedAt: clan.updatedAt
+  };
+  if (viewerId) {
+    const claimed = clan.actClaimed || {};
+    out.actClaimed = [0, 1, 2].map(i => !!claimed[viewerId + '_' + i]);
+    const r = roleOf(clan, viewerId);
+    out.applicants = (r === 'leader' || r === 'officer') ? clan.applicants : [];
+    out.myRole = r || null;
+  }
+  return out;
+}
+function topClans(limit) {
+  const list = [];
+  for (const c of clans.values()) {
+    if (c.system || !c.members.length) continue;
+    list.push({ id: c.id, name: c.name, desc: c.desc || '', icon: c.icon || 'axes_red', lvl: c.lvl || 1, members: c.members.length, maxMembers: clanMaxMembers(c.lvl),
+      power: c.members.reduce((s, m) => s + (m.power || 0), 0), emblem: c.emblem || null, recruit: c.recruit || 'free', bossDefeated: !!c.bossDefeatedThisWeek });
+  }
+  list.sort((a, b) => b.power - a.power || b.lvl - a.lvl || (a.id < b.id ? -1 : 1));
+  return list.slice(0, limit || 100);
+}
+function markTx(txId) {
+  if (!txId) return false;
+  if (txSeen.has(txId)) return false;
+  txSeen.set(txId, Date.now());
+  if (txSeen.size > 20000) { let n = 0; for (const k of txSeen.keys()) { txSeen.delete(k); if (++n >= 5000) break; } }
+  return true;
+}
+
+/* ---------- Облачные сохранения ---------- */
+async function getSave(playerId, key) {
+  if (!savesEnabled) throw httpError(503, 'saves_unavailable');
+  const meta = saveMeta.get(playerId);
+  if (!meta) return null;
+  if (!key || !sameHash(meta.keyHash, hashKey(key))) throw httpError(403, key ? 'bad_key' : 'auth_required');
+  const row = await backend.selectOne('saves', playerId, 'data');
+  if (!row || !row.data) return null;
+  return { rev: meta.rev, score: meta.score, updatedAt: meta.updatedAt, data: row.data };
+}
+async function putSave(playerId, key, body) {
+  if (!savesEnabled) throw httpError(503, 'saves_unavailable');
+  if (!validPlayerId(playerId)) throw httpError(400, 'bad_player_id');
+  if (!key || String(key).length < 16) throw httpError(403, 'auth_required');
+  const h = hashKey(key);
+  const data = body && body.data;
+  if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
+  if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
+  const score = clampInt(body.score, 0, 1e9, 0);
+  const meta = saveMeta.get(playerId);
+  if (meta) {
+    if (!sameHash(meta.keyHash, h)) throw httpError(403, 'bad_key');
+    // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
+    if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
+  }
+  const rev = meta ? meta.rev + 1 : 1;
+  await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]);   // сквозная запись
+  saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
+  return { rev, score };
+}
+
+function stats() {
+  return { backend: stat.backend, cloudSaves: savesEnabled ? 'ok' : 'table_missing', players: players.size, clans: clans.size, saves: saveMeta.size, pendingWrites: dirty.players.size + dirty.clans.size + dirty.deletedClans.size,
+    lastFlushAt: stat.lastFlushAt || null, lastFlushError: stat.lastFlushError, loadError, supabase: sb.enabled ? sb.status : { enabled: false } };
+}
+
+module.exports = {
+  SHARED_CLAN, BOSS_MAX_HP, BOSS_LVL, clanMaxMembers, CLAN_NAME_RE,
+  start, shutdown, isReady: () => ready, stats,
+  cleanText, httpError, validClanId, validPlayerId, mondayKey,
+  authPlayer, requireAuth, requireStrongAuth,
+  upsertPlayer, getPlayer, getRating,
+  getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
+  publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
+  getSave, putSave
+};

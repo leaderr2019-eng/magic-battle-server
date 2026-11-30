@@ -1,15 +1,11 @@
 {
   "name": "magic-battle-server",
-  "version": "1.0.0",
-  "description": "Backend for Heroes of Astoria — Magic Battle (zero npm deps)",
+  "version": "2.0.0",
+  "description": "Backend for Heroes of Astoria — Magic Battle: rating, clans, cloud saves (zero npm dependencies)",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node test/smoke.js"
   },
-  "engines": {
-    "node": ">=18"
-  },
-  "dependencies": {
-    "@supabase/supabase-js": "^2.45.0"
-  }
+  "engines": { "node": ">=18" }
 }

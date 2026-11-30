@@ -1,54 +1,80 @@
-# Рейтинг для magic-battle-server
+# magic-battle-server (v2)
 
-## Файлы
-- `rating.js` — роутер Express
+API для рейтинга, кланов и облачных сохранений игры Heroes of Astoria — Magic Battle.
+Без npm-зависимостей (нужен только Node.js >= 18), хранилище — Supabase через REST.
 
-## Как подключить на Railway
+## Развёртывание: порядок действий
 
-### 1. Скачай текущий код сервера
-В Railway → твой проект → Settings → подключи GitHub-репозиторий сервера
-или скачай исходники, если они у тебя локально.
+### 1. Supabase (один раз)
+1. Supabase → **SQL Editor** → вставьте и выполните `schema.sql`. Скрипт безопасен для повторного запуска и не трогает
+   уже существующие таблицы `profiles`, `clans`, `clan_meta`; создаёт новую таблицу `saves` (облачные сохранения).
+2. Supabase → **Project Settings → API**: скопируйте **Project URL** и ключ **`service_role`**
+   (именно он, а не `anon`: при включённом RLS ключ `anon` молча не сможет писать в таблицы — так данные «исчезали»).
 
-### 2. Положи rating.js рядом с основным файлом сервера
-Обычно это `server.js` или `index.js`.
+### 2. Render
+Сервис Web Service, репозиторий с этим кодом:
 
-### 3. В основном файле сервера добавь:
+| Параметр | Значение |
+|---|---|
+| Build Command | `npm install` (зависимостей нет — выполнится мгновенно) |
+| Start Command | `node server.js` |
+| Health Check Path | `/health` |
 
-```js
-const ratingRouter = require('./rating');
-app.use('/rating', ratingRouter);
+Environment Variables:
+
+| Переменная | Значение |
+|---|---|
+| `SUPABASE_URL` | `https://xxxx.supabase.co` |
+| `SUPABASE_KEY` | ключ **service_role** |
+| `ANALYTICS_KEY` | любой длинный секрет (закрывает `GET /analytics`) |
+
+> Файловая система Render **эфемерна** — всё, что не в Supabase, пропадает при деплое/перезапуске.
+> Поэтому без `SUPABASE_URL`/`SUPABASE_KEY` сервер пишет в локальный файл и предупреждает об этом в логе.
+
+### 3. Проверка
+Откройте `https://<ваш-сервис>.onrender.com/health`:
+```json
+{ "ok": true, "ready": true, "db": { "backend": "supabase", "cloudSaves": "ok", "players": 12, "clans": 3,
+  "pendingWrites": 0, "lastFlushError": null, "loadError": null, "supabase": { "enabled": true, "lastError": null } } }
 ```
+* `ready: false` + `loadError` — сервер не смог прочитать Supabase (неверный URL/ключ, нет таблиц). До исправления он отвечает **503**
+  и НЕ работает с пустыми данными (иначе пустое состояние затёрло бы настоящее).
+* `cloudSaves: "table_missing"` — не выполнен `schema.sql`; рейтинг и кланы работают, облачные сохранения отключены.
+* `lastFlushError` — последняя ошибка записи в Supabase (запись повторяется автоматически, данные не теряются).
 
-Пример:
+### 4. «Засыпание» Render
+Бесплатный тариф засыпает через ~15 минут простоя, первый запрос после этого идёт до минуты. Клиент «будит» сервер при запуске игры
+и повторяет запросы, но для комфорта лучше пинговать `/health` раз в 5–10 минут (UptimeRobot / cron-job.org) либо взять платный тариф.
 
-```js
-const express = require('express');
-const app = express();
-app.use(express.json());
+## Как устроены данные
+* Рейтинг и кланы держатся в памяти и пишутся в Supabase пачками (раз в ~1,5 с, только изменённое; при сбое — повтор с нарастающей паузой;
+  при остановке контейнера — финальный сброс по SIGTERM). При старте всё читается из Supabase до приёма запросов.
+* Существующие строки `profiles` / `clans` / `clan_meta` читаются как есть (имена очищаются от HTML, названия кланов берутся из `clan_meta`).
+* **Облачное сохранение прогресса** (`PUT/GET /saves/:playerId`): ключ — секрет игрока (`x-player-key`), на сервере хранится только его хеш.
+  Менее продвинутое сохранение не может заменить более продвинутое (защита от затирания прогресса новым устройством).
+* **Идентификация**: секретный ключ закрепляется за `playerId` при первом обращении (TOFU) и проверяется во всех действиях игрока;
+  права лидера/офицера проверяются по составу клана на сервере.
 
-// ... существующие роуты кланов ...
+## API
+| Метод | Путь | Назначение |
+|---|---|---|
+| GET | `/health` | статус и диагностика |
+| GET | `/rating?by=power\|level&limit=` | рейтинг (все игроки, включая гостей) |
+| POST | `/players/upsert`, `/rating` | профиль игрока в рейтинг |
+| GET | `/players/profile?id=` | профиль |
+| GET | `/clans/top` , `/clans/mymembership?id=` | список кланов, членство игрока |
+| GET | `/clans/:id?playerId=` , `/clans/:id/appstatus?id=` | клан, статус заявки |
+| POST | `/clans/:id/create` `join` `apply` `approve` `reject` `recruit` `leave` `role` `leader` `disband` `rename` | жизненный цикл клана |
+| POST | `/clans/:id/battle` `donate` `build` `chest` | игровые действия клана |
+| GET/PUT | `/saves/:playerId` | облачное сохранение |
+| WS | `/ws?clanId=` | живые обновления клана |
+| GET | `/vkplay/billing` | уведомление о платеже VK Play (**подпись не проверяется**, см. ниже) |
 
-const ratingRouter = require('./rating');
-app.use('/rating', ratingRouter);
+## Тесты
+`npm test` — интеграционный тест против мок-Supabase (79 проверок: рейтинг, кланы, права, сохранения, сбои БД, рестарт, WebSocket).
 
-app.listen(process.env.PORT || 3000);
-```
-
-### 4. Задеплой
-- Закоммить и запушь в репозиторий, который смотрит Railway
-- Или в Railway → Deployments → Redeploy
-
-### 5. Проверь
-```bash
-# Запись
-curl -X POST https://magic-battle-server-production.up.railway.app/rating \
-  -H "Content-Type: application/json" \
-  -d '{"id":"player123","name":"Герой","power":500,"level":10}'
-
-# Чтение
-curl https://magic-battle-server-production.up.railway.app/rating
-```
-
-## Важно
-Сейчас хранилище in-memory. При рестарте контейнера данные пропадут.
-Для постоянства замени `Map` на Redis или Postgres (Railway имеет оба).
+## Известные ограничения
+* `GET /vkplay/billing` по-прежнему **не проверяет подпись `sign`** (в проекте нет секрета и описания алгоритма площадки) и ничего не начисляет.
+  Прежде чем начислять товары по этому вызову, добавьте проверку подписи.
+* Если площадка отдаёт стабильный id игрока, а на втором устройстве секретного ключа нет — действия игрока вернут 403 `bad_key`;
+  решение: «Код восстановления» в настройках игры (переносит и ключ, и прогресс).
