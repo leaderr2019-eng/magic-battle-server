@@ -26,7 +26,7 @@ const { httpError } = store;
 const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET,POST,PUT,OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, x-player-key',
+  'Access-Control-Allow-Headers': 'Content-Type, x-player-key, x-api-key',
   'Access-Control-Max-Age': '86400'
 };
 function send(res, code, obj, extraHeaders) {
@@ -169,7 +169,7 @@ const lastBattleAt = new Map();
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.0.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.1.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -207,8 +207,35 @@ route('POST', /^\/analytics$/, async c => {
   if (analyticsLog.length > 5000) analyticsLog = analyticsLog.slice(-5000);
   return { ok: true };
 });
+/** Сравнение ключа админки без утечки по времени. */
+const keyOk = (given, expected) => {
+  if (!given || !expected) return false;
+  const a = crypto.createHash('sha256').update(String(given)).digest(), b = crypto.createHash('sha256').update(String(expected)).digest();
+  return crypto.timingSafeEqual(a, b);
+};
+/** Сводка для панели аналитики. Всегда требует ANALYTICS_KEY (если он не задан — эндпоинт выключен). */
+route('GET', /^\/admin\/stats$/, async c => {
+  if (!ANALYTICS_KEY) throw httpError(403, 'admin_disabled');
+  if (!keyOk(c.u.searchParams.get('key') || c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403, 'forbidden');
+  const snap = store.adminSnapshot();
+  const byType = {}, sessions = [];
+  analyticsLog.forEach(e => { byType[e.event] = (byType[e.event] || 0) + 1; if (e.sessionMs > 0) sessions.push(e.sessionMs); });
+  sessions.sort((a, b) => a - b);
+  const now = Date.now();
+  return Object.assign({ ok: true }, snap, {
+    server: { version: '2.1.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    events: {
+      total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
+      uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
+      sessionAvgMs: sessions.length ? Math.round(sessions.reduce((s, x) => s + x, 0) / sessions.length) : 0,
+      sessionMedianMs: sessions.length ? sessions[Math.floor(sessions.length / 2)] : 0,
+      recent: analyticsLog.slice(-300).reverse(),
+      note: 'Журнал событий хранится в памяти сервера (последние 5000) и очищается при перезапуске.'
+    }
+  });
+});
 route('GET', /^\/analytics$/, async c => {
-  if (ANALYTICS_KEY && c.u.searchParams.get('key') !== ANALYTICS_KEY && c.req.headers['x-api-key'] !== ANALYTICS_KEY) throw httpError(403, 'forbidden');
+  if (ANALYTICS_KEY && !keyOk(c.u.searchParams.get('key') || c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403, 'forbidden');
   const limit = Math.min(500, Math.max(1, parseInt(c.u.searchParams.get('limit') || '100', 10) || 100));
   const pid = c.u.searchParams.get('playerId');
   let list = analyticsLog.slice(-limit); if (pid) list = list.filter(e => e.playerId === pid);

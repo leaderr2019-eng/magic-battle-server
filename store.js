@@ -148,6 +148,7 @@ async function init() {
     players.set(r.id, Object.assign({}, d, {
       id: r.id, name: nm || 'Игрок', named: !!nm, power: clampInt(d.power, 0, 1e9, 0), level: clampInt(d.level, 1, 1e6, 1),
       avatar: cleanText(d.avatar, 32, 'viking'), unlocked: Array.isArray(d.unlocked) ? d.unlocked : ['viking'], heroLevels: d.heroLevels && typeof d.heroLevels === 'object' ? d.heroLevels : {},
+      createdAt: d.createdAt || null,        // у старых записей даты первого визита нет
       updatedAt: d.updatedAt || d.ts || Date.now()
     }));
   });
@@ -241,7 +242,7 @@ function requireAuth(playerId, key) {
     let p = players.get(playerId);
     if (!p) {
       if (players.size >= MAX_PLAYERS) throw httpError(429, 'player_limit');
-      p = { id: playerId, name: 'Игрок', power: 0, level: 1, avatar: 'viking', unlocked: ['viking'], heroLevels: {}, verified: false, named: false, updatedAt: Date.now() };
+      p = { id: playerId, name: 'Игрок', power: 0, level: 1, avatar: 'viking', unlocked: ['viking'], heroLevels: {}, verified: false, named: false, createdAt: Date.now(), updatedAt: Date.now() };
       players.set(playerId, p);
     }
     p.keyHash = a.bindHash; touchPlayer(playerId);
@@ -276,6 +277,7 @@ function upsertPlayer(p) {
     verified: p.verified === true || prev.verified === true,
     named: true,
     keyHash: prev.keyHash,
+    createdAt: prev.createdAt !== undefined ? prev.createdAt : Date.now(),   // новый игрок — фиксируем первый визит; старые остаются null
     updatedAt: Date.now()
   };
   players.set(id, row);
@@ -469,6 +471,104 @@ async function putSave(playerId, key, body) {
   return { rev, score };
 }
 
+
+/* ---------- Сводка для панели аналитики (GET /admin/stats, только по ключу) ---------- */
+const GUEST_ID_RE = /^(plr_|tx_|m_\d+_)/i;
+const bucketize = (values, edges, labels) => {
+  const out = labels.map(l => ({ label: l, count: 0 }));
+  values.forEach(v => { let i = 0; while (i < edges.length && v >= edges[i]) i++; out[i].count++; });
+  return out;
+};
+function adminSnapshot() {
+  const now = Date.now(), DAY = 86400000;
+  const all = [...players.values()].filter(p => p.named && p.name);
+  const clanInfo = new Map();
+  clans.forEach(c => { if (!c.system) c.members.forEach(m => clanInfo.set(m.id, { clan: c, member: m })); });
+  const playersOut = all.map(p => {
+    const ci = clanInfo.get(p.id), sm = saveMeta.get(p.id);
+    return {
+      id: p.id, name: p.name, power: p.power || 0, level: p.level || 1, avatar: p.avatar || 'viking',
+      unlocked: p.unlocked || [], heroLevels: p.heroLevels || {}, verified: !!p.verified, guest: GUEST_ID_RE.test(p.id),
+      lastSeen: p.updatedAt || null, createdAt: p.createdAt || null,
+      clanId: ci ? ci.clan.id : null, clanName: ci ? ci.clan.name : null, role: ci ? ci.member.role : null,
+      hasSave: !!sm, saveScore: sm ? sm.score : null, saveRev: sm ? sm.rev : null, saveUpdatedAt: sm ? sm.updatedAt : null
+    };
+  }).sort((a, b) => b.power - a.power).slice(0, 5000);
+
+  const seen = playersOut.map(p => p.lastSeen || 0);
+  const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
+  const created = playersOut.filter(p => p.createdAt);
+  const eligible = created.filter(p => now - p.createdAt > DAY);                       // были бы в игре больше суток назад
+  const returned = eligible.filter(p => (p.lastSeen || 0) - p.createdAt >= DAY);       // и заходили позже, чем через сутки после первого визита
+  const regByDay = {};
+  created.forEach(p => { const d = new Date(p.createdAt).toISOString().slice(0, 10); regByDay[d] = (regByDay[d] || 0) + 1; });
+  const registrations = [];
+  for (let i = 29; i >= 0; i--) { const d = new Date(now - i * DAY).toISOString().slice(0, 10); registrations.push({ date: d, count: regByDay[d] || 0 }); }
+
+  const heroes = {}, avatars = {};
+  playersOut.forEach(p => { p.unlocked.forEach(h => { heroes[h] = (heroes[h] || 0) + 1; }); avatars[p.avatar] = (avatars[p.avatar] || 0) + 1; });
+  const sum = (arr, k) => arr.reduce((s, x) => s + (x[k] || 0), 0);
+
+  const clansOut = [];
+  const curWeek = mondayKey();
+  clans.forEach(c => {
+    if (c.system) return;
+    const leaders = c.members.filter(m => m.role === 'leader');
+    // Недельный сброс выполняется лениво (при обращении к клану). В сводке показываем «как будет после сброса», не изменяя данные,
+    // иначе у неактивного клана до первого обращения висели бы цифры прошлой недели.
+    const stale = c.bossWeek !== curWeek;
+    clansOut.push({
+      id: c.id, name: c.name, lvl: c.lvl || 1, exp: c.exp || 0, desc: c.desc || '', recruit: c.recruit || 'free',
+      members: c.members.length, maxMembers: clanMaxMembers(c.lvl), power: sum(c.members, 'power'),
+      bossHp: stale ? BOSS_MAX_HP : c.bossHp, bossMaxHp: BOSS_MAX_HP, bossLvl: c.bossLvl, bossDefeated: stale ? false : !!c.bossDefeatedThisWeek, bossWeek: stale ? curWeek : c.bossWeek,
+      bossDmgWeek: stale ? 0 : sum(c.members, 'bossDmg'), actPts: stale ? 0 : (c.actPts || 0), applicants: (c.applicants || []).length,
+      leaderCount: leaders.length, leader: leaders[0] ? { id: leaders[0].id, name: leaders[0].name } : null,
+      createdAt: c.createdAt || null, updatedAt: c.updatedAt || null,
+      memberList: c.members.map(m => ({ id: m.id, name: m.name, role: m.role, power: m.power || 0, contrib: m.contrib || 0, bossDmg: stale ? 0 : (m.bossDmg || 0) }))
+    });
+  });
+  clansOut.sort((a, b) => b.power - a.power);
+  const sc = clans.get(SHARED_CLAN);
+
+  // проверки согласованности данных (для вкладки «Сервер»)
+  const problems = [];
+  clansOut.forEach(c => {
+    if (c.members === 0) problems.push('Клан «' + c.name + '» без участников');
+    else if (c.leaderCount !== 1) problems.push('Клан «' + c.name + '»: лидеров ' + c.leaderCount + ' (должен быть 1)');
+    c.memberList.forEach(m => { if (!players.has(m.id)) problems.push('Участник «' + m.name + '» клана «' + c.name + '» не найден среди игроков'); });
+  });
+  let multi = 0; const cnt = new Map();
+  clans.forEach(c => { if (!c.system) c.members.forEach(m => cnt.set(m.id, (cnt.get(m.id) || 0) + 1)); });
+  cnt.forEach(n => { if (n > 1) multi++; });
+  if (multi) problems.push('Игроков, состоящих сразу в нескольких кланах: ' + multi);
+
+  return {
+    generatedAt: now,
+    totals: {
+      players: playersOut.length, guests: playersOut.filter(p => p.guest).length, withClan: playersOut.filter(p => p.clanId).length,
+      clans: clansOut.length, saves: saveMeta.size, withSave: playersOut.filter(p => p.hasSave).length,
+      avgPower: playersOut.length ? Math.round(sum(playersOut, 'power') / playersOut.length) : 0,
+      avgLevel: playersOut.length ? +(sum(playersOut, 'level') / playersOut.length).toFixed(1) : 0,
+      legacyWithoutFirstSeen: playersOut.length - created.length
+    },
+    activity: {
+      online: seen.filter(t => now - t < 6 * 60000).length, dau: seen.filter(t => now - t < DAY).length,
+      wau: seen.filter(t => now - t < 7 * DAY).length, mau: seen.filter(t => now - t < 30 * DAY).length,
+      newToday: created.filter(p => p.createdAt >= dayStart.getTime()).length, new7d: created.filter(p => now - p.createdAt < 7 * DAY).length,
+      returnedDay1: returned.length, returnedEligible: eligible.length
+    },
+    registrations,
+    distributions: {
+      level: bucketize(playersOut.map(p => p.level), [6, 11, 21, 41, 81], ['1–5', '6–10', '11–20', '21–40', '41–80', '81+']),
+      power: bucketize(playersOut.map(p => p.power), [100, 500, 1000, 2500, 5000], ['0–99', '100–499', '500–999', '1000–2499', '2500–4999', '5000+']),
+      heroes, avatars
+    },
+    players: playersOut, clans: clansOut,
+    sharedClan: sc ? { members: sc.members.length, lvl: sc.lvl, exp: sc.exp, actPts: sc.actPts || 0, bossHp: sc.bossHp, bossDefeated: !!sc.bossDefeatedThisWeek } : null,
+    problems
+  };
+}
+
 function stats() {
   return { backend: stat.backend, cloudSaves: savesEnabled ? 'ok' : 'table_missing', players: players.size, clans: clans.size, saves: saveMeta.size, pendingWrites: dirty.players.size + dirty.clans.size + dirty.deletedClans.size,
     lastFlushAt: stat.lastFlushAt || null, lastFlushError: stat.lastFlushError, loadError, supabase: sb.enabled ? sb.status : { enabled: false } };
@@ -482,5 +582,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave
+  getSave, putSave, adminSnapshot
 };
