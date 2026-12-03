@@ -16,7 +16,7 @@ async function call(method, p, body, key) {
 let child = null;
 function startServer(extraEnv) {
   child = spawn(process.execPath, [path.join(__dirname, '..', 'server.js')], {
-    env: Object.assign({}, process.env, { PORT, SUPABASE_URL: 'http://127.0.0.1:' + MOCK_PORT, SUPABASE_KEY: KEY, BATTLE_MIN_INTERVAL_MS: 0, RATE_GET: 100000, RATE_POST: 100000 }, extraEnv || {}),
+    env: Object.assign({}, process.env, { PORT, SUPABASE_URL: 'http://127.0.0.1:' + MOCK_PORT, SUPABASE_KEY: KEY, ANALYTICS_KEY: 'adm-key-123', BATTLE_MIN_INTERVAL_MS: 0, RATE_GET: 100000, RATE_POST: 100000 }, extraEnv || {}),
     stdio: ['ignore', 'pipe', 'pipe']
   });
   child.out = ''; child.stdout.on('data', d => { child.out += d; }); child.stderr.on('data', d => { child.out += d; });
@@ -179,6 +179,27 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   const bill = await call('GET', '/vkplay/billing?uid=u1&sum=10&tid=t_777&merchant_param=' + encodeURIComponent('{"item_id":"gems_100"}'));
   ok(bill.s === 200 && bill.j.itemId === 'gems_100', 'vkplay/billing принимает платёж');
   ok((await call('GET', '/vkplay/billing?uid=u1&sum=10&tid=t_777')).j.duplicate === true, 'повторный tid не обрабатывается дважды');
+  console.log('\n[9b] Панель аналитики: /admin/stats');
+  await call('POST', '/analytics', { playerId: A.id, name: A.name, event: 'login', level: 10, power: 500, sessionMs: 120000 });
+  await call('POST', '/analytics', { playerId: B.id, name: B.name, event: 'battle_win', level: 14, power: 900, sessionMs: 60000 });
+  const adm0 = await fetch(BASE + '/admin/stats'); ok(adm0.status === 403, 'без ключа /admin/stats закрыт');
+  const adm1 = await fetch(BASE + '/admin/stats?key=wrong'); ok(adm1.status === 403, 'с неверным ключом закрыт');
+  const adm2 = await fetch(BASE + '/admin/stats', { headers: { 'x-api-key': 'adm-key-123' } });
+  const ad = await adm2.json();
+  ok(adm2.status === 200 && ad.ok, 'с верным ключом (заголовок x-api-key) данные отдаются');
+  const pre = await fetch(BASE + '/admin/stats', { method: 'OPTIONS', headers: { 'Access-Control-Request-Headers': 'x-api-key', Origin: 'https://x.example' } });
+  ok((pre.headers.get('access-control-allow-headers') || '').includes('x-api-key'), 'CORS разрешает заголовок x-api-key (дашборд с другого домена)');
+  ok(ad.totals.players >= 5 && ad.totals.clans === 2 && ad.totals.withClan >= 3, 'сводка: игроки, кланы, игроки в кланах', ad.totals);
+  ok(ad.activity.online >= 3 && ad.activity.dau >= 3, 'активность: онлайн / DAU считаются по последнему визиту', ad.activity);
+  ok(ad.players.some(p => p.id === 'legacy_1' && p.createdAt === null) && ad.players.some(p => p.id === A.id && p.createdAt > 0), 'дата первого визита: у новых есть, у старых записей null');
+  ok(ad.registrations.length === 30 && ad.registrations.reduce((s, r) => s + r.count, 0) >= 3, 'регистрации по дням за 30 дней');
+  const cl = ad.clans.find(c => c.id === 'clan_t1_abcd');
+  ok(cl && cl.members === 2 && cl.leader && cl.memberList.length === 2 && cl.bossDefeated === true, 'клан: состав, лидер, босс', cl && { m: cl.members, l: cl.leader });
+  ok(ad.players.find(p => p.id === A.id).hasSave === true && ad.players.find(p => p.id === A.id).saveScore > 0, 'у игрока видно облачное сохранение и его счёт');
+  ok(ad.players.find(p => p.id === A.id).clanName === 'Стражи Зари', 'у игрока указан его клан');
+  ok(Array.isArray(ad.problems) && ad.server.db.backend === 'supabase', 'блок проблем данных и диагностика сервера');
+  ok(ad.events.byType.login === 1 && ad.events.byType.battle_win === 1 && ad.events.sessionAvgMs === 90000, 'события: типы и средняя длительность сессии', ad.events);
+  ok(!JSON.stringify(ad).includes('keyHash') && !JSON.stringify(ad).includes(A.key), 'в сводке нет ключей и хешей игроков');
   console.log('\n[10] Неверный ключ Supabase виден сразу');
   await stopServer();
   startServer({ SUPABASE_KEY: 'wrong-service-key' });
@@ -197,6 +218,10 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   const nosv = await call('PUT', '/saves/' + A.id, { data: { v: 1 }, score: 1 }, A.key);
   ok(nosv.s === 503 && nosv.j.error === 'saves_unavailable', 'облачное сохранение честно отвечает 503 saves_unavailable', nosv);
   ok((await call('GET', '/health')).j.db.cloudSaves === 'table_missing', '/health показывает причину');
+  await stopServer();
+  startServer({ ANALYTICS_KEY: '' });
+  await waitReady();
+  ok((await fetch(BASE + '/admin/stats', { headers: { 'x-api-key': 'anything' } })).status === 403, 'без ANALYTICS_KEY админка выключена (а не открыта всем)');
   await stopServer();
   m.srv.close();
   console.log('\nИтого: ' + pass + ' ✔, ' + fail + ' ✘');
