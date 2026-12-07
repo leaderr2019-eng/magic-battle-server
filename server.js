@@ -169,7 +169,7 @@ const lastBattleAt = new Map();
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.1.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.2.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -213,6 +213,17 @@ const keyOk = (given, expected) => {
   const a = crypto.createHash('sha256').update(String(given)).digest(), b = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(a, b);
 };
+/** Поддержка: сбросить привязку устройства игрока (только по ключу админки). */
+route('POST', /^\/admin\/unbind$/, async c => {
+  if (!ANALYTICS_KEY) throw httpError(403, 'admin_disabled');
+  if (!keyOk(c.u.searchParams.get('key') || c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403, 'forbidden');
+  const b = await c.json(), id = String(b.playerId || '');
+  if (!store.validPlayerId(id)) throw httpError(400, 'bad_player_id');
+  const r = await store.adminUnbind(id);
+  if (!r.found) throw httpError(404, 'player_not_found');
+  console.log('[admin] unbind', id, JSON.stringify(r));
+  return { ok: true, playerId: id, unboundProfile: r.player, unboundSave: r.save };
+});
 /** Сводка для панели аналитики. Всегда требует ANALYTICS_KEY (если он не задан — эндпоинт выключен). */
 route('GET', /^\/admin\/stats$/, async c => {
   if (!ANALYTICS_KEY) throw httpError(403, 'admin_disabled');
@@ -223,7 +234,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.1.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.2.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,

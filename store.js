@@ -36,6 +36,7 @@ const players = new Map();      // id -> профиль (+ keyHash, named)
 const clans = new Map();        // id -> клан
 const memberOf = new Map();     // playerId -> clanId (кроме общего системного клана)
 const saveMeta = new Map();     // playerId -> { keyHash, score, rev, updatedAt }
+const authFails = new Map();    // playerId -> { count, lastAt, code } — отказы 403 (для панели поддержки)
 const txSeen = new Map();       // txId -> ts (антидубль наград; в памяти)
 
 const dirty = { players: new Set(), clans: new Set(), deletedClans: new Set() };
@@ -66,6 +67,13 @@ function mondayKey(d) {
 }
 const validClanId = id => typeof id === 'string' && CLAN_ID_RE.test(id);
 const validPlayerId = id => typeof id === 'string' && PLAYER_ID_RE.test(id) && !BANNED_ID_RE.test(id);
+function noteAuthFail(id, code) {
+  if (!id) return;
+  const f = authFails.get(String(id)) || { count: 0, firstAt: Date.now() };
+  f.count++; f.lastAt = Date.now(); f.code = code;
+  authFails.set(String(id), f);
+  if (authFails.size > 500) authFails.delete(authFails.keys().next().value);
+}
 function httpError(status, code, extra) { const e = new Error(code); e.status = status; e.code = code; e.extra = extra || null; return e; }
 
 /* ---------- Файловый бэкенд (локальная разработка / тесты, когда Supabase не настроен) ---------- */
@@ -237,7 +245,7 @@ function authPlayer(playerId, key) {
 }
 function requireAuth(playerId, key) {
   const a = authPlayer(playerId, key);
-  if (!a.ok) throw httpError(a.status, a.code);
+  if (!a.ok) { if (a.status === 403) noteAuthFail(playerId, a.code); throw httpError(a.status, a.code); }
   if (!a.bound && a.bindHash) {            // привязываем ключ к id (создаём «скрытую» запись, пока не пришёл профиль)
     let p = players.get(playerId);
     if (!p) {
@@ -445,7 +453,11 @@ async function getSave(playerId, key) {
   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
   const meta = saveMeta.get(playerId);
   if (!meta) return null;
-  if (!key || !sameHash(meta.keyHash, hashKey(key))) throw httpError(403, key ? 'bad_key' : 'auth_required');
+  if (!key || String(key).length < 16) { noteAuthFail(playerId, 'auth_required'); throw httpError(403, 'auth_required'); }
+  if (!meta.keyHash) {                       // привязку сбросил администратор: ключ закрепляется за первым устройством, которое обратилось
+    meta.keyHash = hashKey(key);
+    await backend.upsert('saves', [{ id: playerId, key_hash: meta.keyHash }]);
+  } else if (!sameHash(meta.keyHash, hashKey(key))) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }
   const row = await backend.selectOne('saves', playerId, 'data');
   if (!row || !row.data) return null;
   return { rev: meta.rev, score: meta.score, updatedAt: meta.updatedAt, data: row.data };
@@ -461,7 +473,7 @@ async function putSave(playerId, key, body) {
   const score = clampInt(body.score, 0, 1e9, 0);
   const meta = saveMeta.get(playerId);
   if (meta) {
-    if (!sameHash(meta.keyHash, h)) throw httpError(403, 'bad_key');
+    if (meta.keyHash && !sameHash(meta.keyHash, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }   // пустой keyHash = привязку сбросил администратор — новый ключ закрепится ниже
     // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
@@ -491,7 +503,7 @@ function adminSnapshot() {
       unlocked: p.unlocked || [], heroLevels: p.heroLevels || {}, verified: !!p.verified, guest: GUEST_ID_RE.test(p.id),
       lastSeen: p.updatedAt || null, createdAt: p.createdAt || null,
       clanId: ci ? ci.clan.id : null, clanName: ci ? ci.clan.name : null, role: ci ? ci.member.role : null,
-      hasSave: !!sm, saveScore: sm ? sm.score : null, saveRev: sm ? sm.rev : null, saveUpdatedAt: sm ? sm.updatedAt : null
+      keyBound: !!p.keyHash, hasSave: !!sm, saveBound: !!(sm && sm.keyHash), saveScore: sm ? sm.score : null, saveRev: sm ? sm.rev : null, saveUpdatedAt: sm ? sm.updatedAt : null
     };
   }).sort((a, b) => b.power - a.power).slice(0, 5000);
 
@@ -563,10 +575,24 @@ function adminSnapshot() {
       power: bucketize(playersOut.map(p => p.power), [100, 500, 1000, 2500, 5000], ['0–99', '100–499', '500–999', '1000–2499', '2500–4999', '5000+']),
       heroes, avatars
     },
+    authFails: [...authFails.entries()].filter(([, f]) => now - f.lastAt < DAY).map(([id, f]) => ({ id, name: (players.get(id) || {}).name || null, code: f.code, count: f.count, firstAt: f.firstAt, lastAt: f.lastAt }))
+      .sort((a, b) => b.lastAt - a.lastAt).slice(0, 100),
     players: playersOut, clans: clansOut,
     sharedClan: sc ? { members: sc.members.length, lvl: sc.lvl, exp: sc.exp, actPts: sc.actPts || 0, bossHp: sc.bossHp, bossDefeated: !!sc.bossDefeatedThisWeek } : null,
     problems
   };
+}
+
+/** Служебная операция поддержки: сбросить привязку устройства (ключа) у игрока — например, если он потерял код восстановления
+ *  или играл с одним платформенным id из разных окон. Ключ закрепится за первым устройством, которое обратится следующим. */
+async function adminUnbind(playerId) {
+  authFails.delete(String(playerId));
+  const res = { player: false, save: false, found: false };
+  const p = players.get(playerId);
+  if (p) { res.found = true; if (p.keyHash) { delete p.keyHash; touchPlayer(playerId); res.player = true; } }
+  const sm = saveMeta.get(playerId);
+  if (sm) { res.found = true; if (sm.keyHash) { await backend.upsert('saves', [{ id: playerId, key_hash: '' }]); sm.keyHash = ''; res.save = true; } }
+  return res;
 }
 
 function stats() {
@@ -582,5 +608,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, adminSnapshot
+  getSave, putSave, adminSnapshot, adminUnbind
 };
