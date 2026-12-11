@@ -593,6 +593,7 @@ async function handle(req, res) {
   } catch (e) {
     const status = e.status || 500;
     if (status >= 500) console.error('[error]', req.method, pathname, e);
+    if (status === 403 && /^(bad_key|auth_required)$/.test(e.code || '')) console.warn('[403]', e.code, req.method, pathname, 'ip=' + clientIp(req), 'keyLen=' + (req.headers['x-player-key'] ? String(req.headers['x-player-key']).length : 0));
     if (!res.headersSent) send(res, status, Object.assign({ ok: false, error: (status >= 500 && status !== 503) ? 'server_error' : (e.code || e.message) }, e.extra || {}));
   }
 }
