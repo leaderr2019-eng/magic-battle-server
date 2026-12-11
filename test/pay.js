@@ -29,5 +29,13 @@ const md5 = s => crypto.createHash('md5').update(s).digest('hex');
   ok((await pay.onNotification(mk('99', 't2', mp))).status === 'ok' && pay.pending('vkp_99').length === 0, 'чужой uid не получает заказ');
   await pay.ack('vkp_77', r.orderId);
   ok(pay.pending('vkp_77').length === 0, 'после подтверждения заказ не показывается');
+  // платформенный аккаунт, к которому раньше привязался случайный ключ, должен принять ключ, выведенный сервером
+  store.setKeyDeriver(id => { const m = /^vkp_(\d+)$/.exec(id); return m ? pay.deriveKey(m[1]) : null; });
+  const good = pay.deriveKey('500');
+  let bad = null; try { store.requireAuth('vkp_500', 'randomkey-randomkey-1234'); } catch (x) { bad = x; }
+  ok(bad && bad.code === 'bad_key', 'случайный ключ для платформенного аккаунта отклоняется');
+  ok(store.requireAuth('vkp_500', good).ok, 'выведенный сервером ключ принимается');
+  store.getPlayer; const pl = store.players.get('vkp_500'); pl.keyHash = 'aa'.repeat(32);   // имитируем старую привязку чужого ключа
+  ok(store.requireAuth('vkp_500', good).ok && pl.keyHash !== 'aa'.repeat(32), 'старая привязка перезаписывается выведенным ключом');
   console.log('\nИтого pay: ' + pass + ' ✔, ' + fail + ' ✘'); process.exit(fail ? 1 : 0);
 })();
