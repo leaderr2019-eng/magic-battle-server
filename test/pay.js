@@ -1,0 +1,33 @@
+// Проверка платежей без сети: подпись, идемпотентность, сопоставление заказа
+'use strict';
+process.env.DATA_DIR = require('os').tmpdir() + '/mb-pay-' + Date.now();
+process.env.VKPLAY_SECRET = 'testsecret'; process.env.VKPLAY_GMRID = '1';
+delete process.env.SUPABASE_URL; delete process.env.SUPABASE_KEY;
+const crypto = require('crypto');
+const store = require('../store'); const pay = require('../pay');
+let pass = 0, fail = 0;
+const ok = (c, n, i) => { if (c) { pass++; console.log('  ✔ ' + n); } else { fail++; console.log('  ✘ ' + n + (i !== undefined ? ' → ' + JSON.stringify(i) : '')); } };
+const md5 = s => crypto.createHash('md5').update(s).digest('hex');
+(async () => {
+  await store.start(); await pay.load();
+  // пример из документации: подпись = md5(отсортированные key=value + секрет)
+  const sign = pay.signParams({ uid: '596343600', sum: '120.5', tid: '51aa3c7d-a32b-45ec-973e-10e6e9f70851', merchant_param: '{}' });
+  ok(sign === md5('merchant_param={}sum=120.5tid=51aa3c7d-a32b-45ec-973e-10e6e9f70851uid=596343600testsecret'), 'формат подписи совпадает с документацией');
+  // эмулируем VK Play: подменяем fetch
+  global.fetch = async (url, opt) => ({ json: async () => ({ status: 'ok', url: 'https://pay.example/win' }) });
+  const r = await pay.createOrder('vkp_77', '77', 'gems_550', '::ffff:8.8.8.8');
+  ok(r.url && r.orderId, 'создан заказ и получен URL окна', r);
+  let e = null; try { await pay.createOrder('vkp_77', '77', 'gems_1', '1.1.1.1'); } catch (x) { e = x; }
+  ok(e && e.code === 'bad_product', 'неизвестный товар отклонён');
+  const mk = (uid, tid, mp, goodSign) => { const q = new URLSearchParams({ uid, sum: '199', tid, merchant_param: mp }); q.set('sign', goodSign === false ? 'deadbeef' : pay.signParams({ uid, sum: '199', tid, merchant_param: mp })); return q; };
+  const mp = JSON.stringify({ uid: '77', amount: 199, additional_param: r.orderId });
+  ok((await pay.onNotification(mk('77', 't1', mp, false))).errcode === 5001, 'неверная подпись → 5001');
+  ok(pay.pending('vkp_77').length === 0, 'без верной подписи ничего не зачислено');
+  ok((await pay.onNotification(mk('77', 't1', mp))).status === 'ok', 'верное уведомление принято');
+  ok(pay.pending('vkp_77').length === 1 && pay.pending('vkp_77')[0].productId === 'gems_550', 'заказ оплачен и ждёт выдачи');
+  ok((await pay.onNotification(mk('77', 't1', mp))).status === 'ok' && pay.pending('vkp_77').length === 1, 'повтор уведомления не дублирует');
+  ok((await pay.onNotification(mk('99', 't2', mp))).status === 'ok' && pay.pending('vkp_99').length === 0, 'чужой uid не получает заказ');
+  await pay.ack('vkp_77', r.orderId);
+  ok(pay.pending('vkp_77').length === 0, 'после подтверждения заказ не показывается');
+  console.log('\nИтого pay: ' + pass + ' ✔, ' + fail + ' ✘'); process.exit(fail ? 1 : 0);
+})();

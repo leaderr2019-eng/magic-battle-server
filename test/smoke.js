@@ -176,9 +176,9 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok(events.some(e => e.event && e.event.kind === 'donate'), 'действие участника рассылается по WebSocket');
   ws.close();
 
-  const bill = await call('GET', '/vkplay/billing?uid=u1&sum=10&tid=t_777&merchant_param=' + encodeURIComponent('{"item_id":"gems_100"}'));
-  ok(bill.s === 200 && bill.j.itemId === 'gems_100', 'vkplay/billing принимает платёж');
-  ok((await call('GET', '/vkplay/billing?uid=u1&sum=10&tid=t_777')).j.duplicate === true, 'повторный tid не обрабатывается дважды');
+  // платежи VK Play: без секрета сервер просит повторить позже, с неверной подписью — отказывает (полные проверки — test/pay.js)
+  const bill = await call('GET', '/vkplay/billing?uid=u1&sum=10&tid=t_777&merchant_param=' + encodeURIComponent('{}') + '&sign=bad');
+  ok(bill.s === 200 && bill.j.status === 'error', 'vkplay/billing без верной подписи ничего не принимает');
   console.log('\n[9b] Панель аналитики: /admin/stats');
   await call('POST', '/analytics', { playerId: A.id, name: A.name, event: 'login', level: 10, power: 500, sessionMs: 120000 });
   await call('POST', '/analytics', { playerId: B.id, name: B.name, event: 'battle_win', level: 14, power: 900, sessionMs: 60000 });
