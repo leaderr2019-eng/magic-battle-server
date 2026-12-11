@@ -9,6 +9,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const store = require('./store');
+const pay = require('./pay');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
@@ -253,17 +254,46 @@ route('GET', /^\/analytics$/, async c => {
   return { ok: true, count: list.length, list };
 });
 
-/* --- VK Play: уведомление о платеже (перенесено из прежней версии без изменений поведения) ---
-   ВНИМАНИЕ: подпись `sign` НЕ проверяется — нет спецификации/секрета площадки в репозитории. Эндпоинт только фиксирует
-   платёж идемпотентно (по tid) и ничего не начисляет; перед начислением товаров обязательно добавьте проверку подписи. */
-route('GET', /^\/vkplay\/billing$/, async c => {
-  const uid = c.u.searchParams.get('uid'), sum = c.u.searchParams.get('sum'), tid = c.u.searchParams.get('tid');
-  if (!uid || !tid) throw httpError(400, 'uid_and_tid_required');
-  if (!store.markTx('vkplay_' + tid)) return { ok: true, duplicate: true };
-  let itemId = null;
-  try { const mp = JSON.parse(c.u.searchParams.get('merchant_param') || '{}'); itemId = mp.item_id || mp.itemId || null; } catch (e) { /* */ }
-  console.log('[vkplay] payment', { uid, sum, tid, itemId, signChecked: false });
-  return { ok: true, uid, sum, itemId };
+/* --- VK Play: платежи (подробности в pay.js) --- */
+// Уведомление об оплате вызывает сервер VK Play (GET, подпись md5). Отвечаем JSON {"status":"ok"}.
+route('GET', /^\/vkplay\/billing$/, async c => pay.onNotification(c.u.searchParams));
+const vkPlayerId = vkUid => 'vkp_' + String(vkUid);
+route('POST', /^\/pay\/create$/, async c => {
+  const b = await c.json(), playerId = String(b.playerId || '');
+  if (playerId !== vkPlayerId(b.vkUid)) throw httpError(403, 'not_platform_account');    // покупать можно только с платформенного аккаунта
+  store.requireStrongAuth(playerId, c.key);
+  const r = await pay.createOrder(playerId, b.vkUid, String(b.productId || ''), clientIp(c.req));
+  return Object.assign({ ok: true }, r);
+});
+route('GET', /^\/pay\/pending$/, async c => {
+  const playerId = String(c.u.searchParams.get('playerId') || '');
+  store.requireStrongAuth(playerId, c.key);
+  return { ok: true, list: pay.pending(playerId) };
+});
+route('POST', /^\/pay\/ack$/, async c => {
+  const b = await c.json(), playerId = String(b.playerId || '');
+  store.requireStrongAuth(playerId, c.key);
+  return pay.ack(playerId, b.orderId);
+});
+route('GET', /^\/pay\/status$/, async c => {
+  const playerId = String(c.u.searchParams.get('playerId') || '');
+  store.requireStrongAuth(playerId, c.key);
+  return Object.assign({ ok: true }, pay.orderStatus(playerId, c.u.searchParams.get('orderId')));
+});
+
+/* --- VK Play: единый аккаунт. Ключ игрока выводится из uid платформы (одинаков на всех устройствах),
+   поэтому прогресс и покупки следуют за аккаунтом, а не за устройством.
+   ВАЖНО: пока не подключена проверка токена GAS (verifyPlatformToken), выдача ключа по одному uid небезопасна —
+   режим включается явно: VKPLAY_AUTH_MODE=trust. --- */
+const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
+function verifyPlatformToken(uid, token) { return false; }   // TODO: проверка токена getAuthToken через GAS (server-server), когда будет документация
+route('POST', /^\/auth\/vkplay$/, async c => {
+  const b = await c.json(), uid = String(b.uid || '');
+  if (!/^\d{1,20}$/.test(uid)) throw httpError(400, 'bad_uid');
+  if (!pay.configured()) throw httpError(503, 'auth_not_configured');
+  if (!(AUTH_MODE === 'trust' || verifyPlatformToken(uid, b.hash))) throw httpError(403, 'auth_not_verified');
+  const key = crypto.createHmac('sha256', process.env.VKPLAY_SECRET).update('player-key:' + uid).digest('hex').slice(0, 48);
+  return { ok: true, playerId: vkPlayerId(uid), key };
 });
 
 /* --- облачные сохранения --- */
@@ -584,7 +614,7 @@ server.listen(PORT, () => {
   console.log('[magic-battle-server] listening on :' + PORT);
   if (!process.env.SUPABASE_URL || !(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)) console.warn('[warn] SUPABASE_URL/SUPABASE_KEY не заданы — данные пишутся в локальный файл и ПРОПАДУТ при деплое на Render.');
   if (!ANALYTICS_KEY) console.warn('[warn] ANALYTICS_KEY не задан — GET /analytics открыт всем.');
-  store.start();
+  store.start().then(() => pay.load()).catch(e => console.error('[start]', e));
 });
 
 let stopping = false;

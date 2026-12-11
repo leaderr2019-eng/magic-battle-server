@@ -1,0 +1,137 @@
+/**
+ * Платежи VK Play (браузерные игры): создание платёжного окна и приём уведомления об оплате.
+ * Спецификация: «Интеграция платежей» (billing/client, уведомление GET с подписью md5).
+ *
+ * Переменные окружения:
+ *   VKPLAY_GMRID    id игры на VK Play (по умолчанию 52280)
+ *   VKPLAY_SECRET   «Секрет для API игр» (кабинет разработчика → Системные свойства)
+ *
+ * Порядок: клиент → POST /pay/create → сервер получает URL окна у VK Play → клиент открывает его →
+ * VK Play зовёт GET /vkplay/billing (проверяем подпись, помечаем заказ оплаченным) →
+ * клиент забирает оплаченные заказы (GET /pay/pending), начисляет товар у себя и подтверждает (POST /pay/ack).
+ */
+'use strict';
+const crypto = require('crypto');
+const store = require('./store');
+const { httpError } = store;
+
+const GMRID = String(process.env.VKPLAY_GMRID || '52280').trim();
+const SECRET = String(process.env.VKPLAY_SECRET || '').trim();
+const API = (process.env.VKPLAY_API || 'https://vkplay.ru').replace(/\/+$/, '');
+
+// Каталог (цены принадлежат серверу — клиенту доверять нельзя). Совпадает с MB.SHOP в клиенте (core.js).
+const CATALOG = {
+  gems_100:  { amount: 49,  description: '100 изумрудов',  kind: 'gems', gems: 100 },
+  gems_550:  { amount: 199, description: '550 изумрудов',  kind: 'gems', gems: 550 },
+  gems_1200: { amount: 399, description: '1200 изумрудов', kind: 'gems', gems: 1200 },
+  gems_3000: { amount: 899, description: '3000 изумрудов', kind: 'gems', gems: 3000 },
+  hero_archer: { amount: 299, description: 'Герой: Ярра Огнецвет', kind: 'hero', hero: 'archer' },
+  hero_boar:   { amount: 399, description: 'Герой: Хрюндель',      kind: 'hero', hero: 'boar' }
+};
+
+const md5 = s => crypto.createHash('md5').update(s, 'utf8').digest('hex');
+/** Подпись: параметры (без sign) по алфавиту ключей, склеены как key=value без разделителей и кодирования, + секрет. */
+function signParams(params) {
+  const str = Object.keys(params).sort().map(k => k + '=' + params[k]).join('');
+  return md5(str + SECRET);
+}
+const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+
+/* ---------- Заказы (в памяти + Supabase, таблица orders) ---------- */
+const orders = new Map();      // orderId -> { id, playerId, vkUid, product, amount, status, tid, createdAt, paidAt, ackAt }
+const tids = new Map();        // tid -> orderId (идемпотентность уведомлений)
+let persistent = false;
+
+async function load() {
+  try {
+    const rows = await store.backend.selectAll('orders', 'id,data');
+    rows.forEach(r => { if (r && r.data && r.data.id) { orders.set(r.data.id, r.data); if (r.data.tid) tids.set(r.data.tid, r.data.id); } });
+    persistent = true;
+    console.log('[pay] заказов загружено: ' + orders.size);
+  } catch (e) {
+    persistent = false;
+    console.warn('[pay] таблица orders недоступна — заказы хранятся только в памяти. Выполните schema.sql. (' + String(e.message).slice(0, 120) + ')');
+  }
+}
+async function save(o) {
+  if (!persistent) return;
+  await store.backend.upsert('orders', [{ id: o.id, data: o, updated_at: new Date().toISOString() }]);
+}
+
+const newOrderId = () => 'o_' + Date.now().toString(36) + crypto.randomBytes(5).toString('hex');
+const ipv4 = ip => { const m = String(ip || '').match(/(\d{1,3}(?:\.\d{1,3}){3})/); return m ? m[1] : ''; };
+
+/** POST /pay/create: { playerId, productId, vkUid } (+ x-player-key) → { orderId, url } */
+async function createOrder(playerId, vkUid, productId, ip) {
+  if (!SECRET) throw httpError(503, 'billing_not_configured');
+  const prod = CATALOG[productId];
+  if (!prod) throw httpError(400, 'bad_product');
+  if (!/^\d{1,20}$/.test(String(vkUid || ''))) throw httpError(400, 'bad_vk_uid');
+  if (prod.kind === 'hero') {   // уже оплаченного героя второй раз не продаём
+    for (const o of orders.values()) if (o.playerId === playerId && o.product === productId && o.status !== 'created') throw httpError(409, 'already_owned');
+  }
+  const o = { id: newOrderId(), playerId, vkUid: String(vkUid), product: productId, amount: prod.amount, status: 'created', tid: null, createdAt: Date.now() };
+  const merchant = {
+    uid: String(vkUid), ip: ipv4(ip), amount: prod.amount, currency: 'RUB',
+    description: prod.description.slice(0, 50), item_id: productId, additional_param: o.id
+  };
+  const mp = JSON.stringify(merchant);
+  const sign = signParams({ merchant_param: mp });
+  let data;
+  try {
+    const res = await fetch(API + '/app/' + GMRID + '/billing/client?sign=' + sign, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'merchant_param=' + encodeURIComponent(mp),
+      signal: AbortSignal.timeout(15000)
+    });
+    data = await res.json();
+  } catch (e) { throw httpError(502, 'billing_unreachable'); }
+  if (!data || data.status !== 'ok' || !data.url) {
+    console.warn('[pay] billing/client отказ:', JSON.stringify(data).slice(0, 300));
+    throw httpError(502, 'billing_error', { errcode: data && data.errcode, errmsg: data && data.errmsg });
+  }
+  orders.set(o.id, o);
+  save(o).catch(e => console.error('[pay] save', e.message));
+  return { orderId: o.id, url: data.url };
+}
+
+/** GET /vkplay/billing — уведомление об оплате. Возвращает объект для ответа VK Play. */
+async function onNotification(q) {
+  if (!SECRET) return { status: 'error', errcode: 0, errmsg: 'not_configured' };      // errcode 0 = «повторите позже»
+  const uid = q.get('uid'), sum = q.get('sum'), tid = q.get('tid'), mp = q.get('merchant_param'), given = q.get('sign');
+  if (uid == null || sum == null || tid == null || mp == null || !given) return { status: 'error', errcode: 2000, errmsg: 'bad_params' };
+  const expect = signParams({ uid, sum, tid, merchant_param: mp });
+  if (!safeEq(expect, String(given).toLowerCase())) { console.warn('[pay] неверная подпись, tid=' + tid); return { status: 'error', errcode: 5001, errmsg: 'bad_sign' }; }
+  if (tids.has(tid)) return { status: 'ok' };                                           // повтор уведомления — не зачисляем второй раз
+  let param = {}; try { param = JSON.parse(mp) || {}; } catch (e) { /* пустой */ }
+  const o = orders.get(String(param.additional_param || ''));
+  if (!o || String(o.vkUid) !== String(uid)) {
+    console.warn('[pay] платёж без известного заказа, tid=' + tid + ' uid=' + uid + ' param=' + mp.slice(0, 200));
+    tids.set(tid, null);
+    return { status: 'ok' };                                                            // оплата дошла, но сопоставить нечего: фиксируем в логах для ручного разбора
+  }
+  if (o.status === 'created') { o.status = 'paid'; o.tid = tid; o.paidSum = sum; o.paidAt = Date.now(); }
+  tids.set(tid, o.id);
+  try { await save(o); } catch (e) { console.error('[pay] save', e.message); return { status: 'error', errcode: 0, errmsg: 'retry' }; }
+  return { status: 'ok' };
+}
+
+function pending(playerId) {
+  const list = [];
+  for (const o of orders.values()) if (o.playerId === playerId && o.status === 'paid') list.push({ orderId: o.id, productId: o.product, tid: o.tid });
+  return list;
+}
+async function ack(playerId, orderId) {
+  const o = orders.get(String(orderId));
+  if (!o || o.playerId !== playerId) throw httpError(404, 'order_not_found');
+  if (o.status === 'paid') { o.status = 'delivered'; o.ackAt = Date.now(); await save(o); }
+  return { ok: true };
+}
+function orderStatus(playerId, orderId) {
+  const o = orders.get(String(orderId));
+  if (!o || o.playerId !== playerId) throw httpError(404, 'order_not_found');
+  return { orderId: o.id, status: o.status, productId: o.product };
+}
+
+module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, CATALOG, configured: () => !!SECRET, GMRID };

@@ -41,3 +41,14 @@ alter table public.profiles   enable row level security;
 alter table public.clans      enable row level security;
 alter table public.saves      enable row level security;
 alter table public.clan_meta  enable row level security;
+
+-- Исправление ошибки «null value in column "data" of relation "saves"» (сброс привязки писал строку без data)
+alter table public.saves alter column data set default '{}'::jsonb;
+
+-- Заказы VK Play (платежи). Сервер ходит service_role-ключом, политики не нужны.
+create table if not exists public.orders (
+  id          text primary key,                            -- orderId
+  data        jsonb       not null default '{}'::jsonb,    -- заказ: игрок, товар, статус, tid платежа
+  updated_at  timestamptz not null default now()
+);
+alter table public.orders enable row level security;

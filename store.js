@@ -83,7 +83,7 @@ let fileDb = null;
 function fileLoad() {
   if (fileDb) return fileDb;
   try { fileDb = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { fileDb = {}; }
-  ['profiles', 'clans', 'saves', 'clan_meta'].forEach(t => { fileDb[t] = fileDb[t] || {}; });
+  ['profiles', 'clans', 'saves', 'clan_meta', 'orders'].forEach(t => { fileDb[t] = fileDb[t] || {}; });
   return fileDb;
 }
 function fileSave() {
@@ -608,5 +608,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, adminSnapshot, adminUnbind
+  getSave, putSave, adminSnapshot, adminUnbind, backend
 };

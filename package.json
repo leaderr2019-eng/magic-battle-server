@@ -1,11 +1,11 @@
 {
   "name": "magic-battle-server",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Backend for Heroes of Astoria — Magic Battle: rating, clans, cloud saves (zero npm dependencies)",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/smoke.js && node test/unit.js"
+    "test": "node test/smoke.js && node test/unit.js && node test/pay.js"
   },
   "engines": { "node": ">=18" }
 }
