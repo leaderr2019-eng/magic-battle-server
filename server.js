@@ -170,7 +170,7 @@ const lastBattleAt = new Map();
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.2.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.3.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -235,7 +235,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.2.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.3.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -286,13 +286,14 @@ route('GET', /^\/pay\/status$/, async c => {
    ВАЖНО: пока не подключена проверка токена GAS (verifyPlatformToken), выдача ключа по одному uid небезопасна —
    режим включается явно: VKPLAY_AUTH_MODE=trust. --- */
 const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
+store.setKeyDeriver(id => { const m = /^vkp_(\d{1,20})$/.exec(String(id)); return m && pay.configured() ? pay.deriveKey(m[1]) : null; });
 function verifyPlatformToken(uid, token) { return false; }   // TODO: проверка токена getAuthToken через GAS (server-server), когда будет документация
 route('POST', /^\/auth\/vkplay$/, async c => {
   const b = await c.json(), uid = String(b.uid || '');
   if (!/^\d{1,20}$/.test(uid)) throw httpError(400, 'bad_uid');
   if (!pay.configured()) throw httpError(503, 'auth_not_configured');
   if (!(AUTH_MODE === 'trust' || verifyPlatformToken(uid, b.hash))) throw httpError(403, 'auth_not_verified');
-  const key = crypto.createHmac('sha256', process.env.VKPLAY_SECRET).update('player-key:' + uid).digest('hex').slice(0, 48);
+  const key = pay.deriveKey(uid);
   return { ok: true, playerId: vkPlayerId(uid), key };
 });
 

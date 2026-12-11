@@ -232,8 +232,19 @@ async function shutdown(timeoutMs) {
 /* ---------- Игроки и авторизация ---------- */
 /** Идентификация по секретному ключу клиента (TOFU: ключ закрепляется за id при первом обращении).
  *  Без этого любой, кто видит id в рейтинге, мог бы писать от чужого имени (кик из клана, подмена рейтинга). */
+/** Платформенные аккаунты (vkp_<uid>): ключ не случайный, а выводится сервером из секрета и uid — он одинаков на всех устройствах.
+ *  Для них единственный правильный ключ известен серверу, поэтому «старая» привязка случайного ключа (из времён до входа через VK Play) не мешает. */
+let keyDeriver = null;
+function setKeyDeriver(fn) { keyDeriver = typeof fn === 'function' ? fn : null; }
+function derivedHash(playerId) { const k = keyDeriver && keyDeriver(playerId); return k ? hashKey(k) : null; }
 function authPlayer(playerId, key) {
   if (!validPlayerId(playerId)) return { ok: false, status: 400, code: 'bad_player_id' };
+  const dh = derivedHash(playerId);
+  if (dh) {
+    const h0 = key ? hashKey(key) : null;
+    if (!h0) return { ok: false, status: 403, code: 'auth_required' };
+    return sameHash(dh, h0) ? { ok: true, bound: false, bindHash: dh } : { ok: false, status: 403, code: 'bad_key' };
+  }
   const p = players.get(playerId);
   const bound = p && p.keyHash;
   const h = key ? hashKey(key) : null;
@@ -454,7 +465,11 @@ async function getSave(playerId, key) {
   const meta = saveMeta.get(playerId);
   if (!meta) return null;
   if (!key || String(key).length < 16) { noteAuthFail(playerId, 'auth_required'); throw httpError(403, 'auth_required'); }
-  if (!meta.keyHash) {                       // привязку сбросил администратор: ключ закрепляется за первым устройством, которое обратилось
+  const dh = derivedHash(playerId);
+  if (dh) {
+    if (!sameHash(dh, hashKey(key))) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }
+    if (meta.keyHash !== dh) { meta.keyHash = dh; await backend.upsert('saves', [{ id: playerId, key_hash: dh }]); }   // перепривязка старого случайного ключа
+  } else if (!meta.keyHash) {                       // привязку сбросил администратор: ключ закрепляется за первым устройством, которое обратилось
     meta.keyHash = hashKey(key);
     await backend.upsert('saves', [{ id: playerId, key_hash: meta.keyHash }]);
   } else if (!sameHash(meta.keyHash, hashKey(key))) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }
@@ -473,7 +488,9 @@ async function putSave(playerId, key, body) {
   const score = clampInt(body.score, 0, 1e9, 0);
   const meta = saveMeta.get(playerId);
   if (meta) {
-    if (meta.keyHash && !sameHash(meta.keyHash, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }   // пустой keyHash = привязку сбросил администратор — новый ключ закрепится ниже
+    const dh = derivedHash(playerId);
+    if (dh) { if (!sameHash(dh, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); } }
+    else if (meta.keyHash && !sameHash(meta.keyHash, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }   // пустой keyHash = привязку сбросил администратор — новый ключ закрепится ниже
     // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
@@ -608,5 +625,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, adminSnapshot, adminUnbind, backend
+  getSave, putSave, adminSnapshot, adminUnbind, backend, setKeyDeriver
 };

@@ -29,6 +29,8 @@ const CATALOG = {
   hero_boar:   { amount: 399, description: 'Герой: Хрюндель',      kind: 'hero', hero: 'boar' }
 };
 
+/** Ключ игрока платформенного аккаунта: HMAC от секрета игры и uid (одинаков на всех устройствах, подобрать без секрета нельзя). */
+const deriveKey = uid => crypto.createHmac('sha256', SECRET).update('player-key:' + uid).digest('hex').slice(0, 48);
 const md5 = s => crypto.createHash('md5').update(s, 'utf8').digest('hex');
 /** Подпись: параметры (без sign) по алфавиту ключей, склеены как key=value без разделителей и кодирования, + секрет. */
 function signParams(params) {
@@ -134,4 +136,4 @@ function orderStatus(playerId, orderId) {
   return { orderId: o.id, status: o.status, productId: o.product };
 }
 
-module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, CATALOG, configured: () => !!SECRET, GMRID };
+module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, deriveKey, CATALOG, configured: () => !!SECRET, GMRID };
