@@ -37,5 +37,26 @@ const md5 = s => crypto.createHash('md5').update(s).digest('hex');
   ok(store.requireAuth('vkp_500', good).ok, 'выведенный сервером ключ принимается');
   store.getPlayer; const pl = store.players.get('vkp_500'); pl.keyHash = 'aa'.repeat(32);   // имитируем старую привязку чужого ключа
   ok(store.requireAuth('vkp_500', good).ok && pl.keyHash !== 'aa'.repeat(32), 'старая привязка перезаписывается выведенным ключом');
+  // GAS: подпись по uid, hash, ip и appid; ответ ok / ошибка
+  let seen = null;
+  global.fetch = async url => { seen = String(url); return { json: async () => (/hash=GOOD/.test(seen) ? { status: 'ok' } : { status: 'error', errcode: 10, errmsg: 'gas_otp_error' }) }; };
+  const g1 = await pay.verifyToken('500', 'GOOD', '::ffff:8.8.4.4');
+  ok(g1.ok, 'GAS: верный токен принят');
+  const expectSign = md5('appid=1hash=GOODip=8.8.4.4uid=500testsecret');
+  ok(seen.indexOf('/app/1/gas?') > 0 && seen.indexOf('sign=' + expectSign) > 0, 'GAS: подпись = md5(appid,hash,ip,uid + секрет)', seen);
+  const g2 = await pay.verifyToken('500', 'BAD', '8.8.4.4');
+  ok(!g2.ok && g2.error === 'gas_otp_error', 'GAS: неверный токен отклонён');
+  ok(!(await pay.verifyToken('abc', 'GOOD', '1.1.1.1')).ok, 'GAS: некорректный uid отклонён без запроса');
+  // Пикабу: JWT HS256
+  const pkb = require('../pkb');
+  const b64u = o => Buffer.from(typeof o === 'string' ? o : JSON.stringify(o)).toString('base64url');
+  const jwt = (payload, secret, alg) => { const h = b64u({ typ: 'JWT', alg: alg || 'HS256' }), p = b64u(payload); return h + '.' + p + '.' + crypto.createHmac('sha256', secret).update(h + '.' + p).digest('base64url'); };
+  const good1 = jwt({ id: 'abc123', isAuthorized: true, name: 'X', avatar: '' }, 'pkbsecret');
+  ok(pkb.verifySigned(good1, 'pkbsecret') && pkb.verifySigned(good1, 'pkbsecret').id === 'abc123', 'Пикабу: верная подпись принята');
+  ok(pkb.verifySigned(good1, 'другой') === null, 'Пикабу: чужой ключ отклонён');
+  ok(pkb.verifySigned(good1.slice(0, -2) + 'AA', 'pkbsecret') === null, 'Пикабу: подделанная подпись отклонена');
+  ok(pkb.verifySigned(jwt({ id: 'a', isAuthorized: true }, 'pkbsecret', 'none'), 'pkbsecret') === null, 'Пикабу: алгоритм не HS256 отклонён');
+  const forged = good1.split('.'); forged[1] = b64u({ id: 'victim', isAuthorized: true }); 
+  ok(pkb.verifySigned(forged.join('.'), 'pkbsecret') === null, 'Пикабу: подмена id в payload отклонена');
   console.log('\nИтого pay: ' + pass + ' ✔, ' + fail + ' ✘'); process.exit(fail ? 1 : 0);
 })();
