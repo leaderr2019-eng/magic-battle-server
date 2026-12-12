@@ -612,6 +612,17 @@ async function adminUnbind(playerId) {
   return res;
 }
 
+/** Принудительная привязка ключа игрока — только после проверки подписи платформы (Пикабу): старый случайный ключ другого устройства перестаёт действовать. */
+async function forceBindKey(playerId, key) {
+  const h = hashKey(key);
+  authFails.delete(String(playerId));
+  const p = players.get(playerId);
+  if (p && p.keyHash !== h) { p.keyHash = h; touchPlayer(playerId); }
+  const sm = saveMeta.get(playerId);
+  if (sm && sm.keyHash !== h) { await backend.upsert('saves', [{ id: playerId, key_hash: h }]); sm.keyHash = h; }
+  return { ok: true };
+}
+
 function stats() {
   return { backend: stat.backend, cloudSaves: savesEnabled ? 'ok' : 'table_missing', players: players.size, clans: clans.size, saves: saveMeta.size, pendingWrites: dirty.players.size + dirty.clans.size + dirty.deletedClans.size,
     lastFlushAt: stat.lastFlushAt || null, lastFlushError: stat.lastFlushError, loadError, supabase: sb.enabled ? sb.status : { enabled: false } };
@@ -625,5 +636,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, adminSnapshot, adminUnbind, backend, setKeyDeriver
+  getSave, putSave, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };

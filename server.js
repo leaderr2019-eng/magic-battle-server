@@ -10,6 +10,7 @@ const http = require('http');
 const crypto = require('crypto');
 const store = require('./store');
 const pay = require('./pay');
+const pkb = require('./pkb');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
@@ -170,7 +171,7 @@ const lastBattleAt = new Map();
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.3.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.4.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -235,7 +236,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.3.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.4.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -283,18 +284,34 @@ route('GET', /^\/pay\/status$/, async c => {
 
 /* --- VK Play: единый аккаунт. Ключ игрока выводится из uid платформы (одинаков на всех устройствах),
    поэтому прогресс и покупки следуют за аккаунтом, а не за устройством.
-   ВАЖНО: пока не подключена проверка токена GAS (verifyPlatformToken), выдача ключа по одному uid небезопасна —
-   режим включается явно: VKPLAY_AUTH_MODE=trust. --- */
+   Принадлежность uid подтверждается одноразовым токеном getAuthToken, который проверяет GAS (pay.verifyToken).
+   Временный запасной режим VKPLAY_AUTH_MODE=trust отключает проверку — включать только если GAS недоступен. --- */
 const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
 store.setKeyDeriver(id => { const m = /^vkp_(\d{1,20})$/.exec(String(id)); return m && pay.configured() ? pay.deriveKey(m[1]) : null; });
-function verifyPlatformToken(uid, token) { return false; }   // TODO: проверка токена getAuthToken через GAS (server-server), когда будет документация
 route('POST', /^\/auth\/vkplay$/, async c => {
   const b = await c.json(), uid = String(b.uid || '');
   if (!/^\d{1,20}$/.test(uid)) throw httpError(400, 'bad_uid');
   if (!pay.configured()) throw httpError(503, 'auth_not_configured');
-  if (!(AUTH_MODE === 'trust' || verifyPlatformToken(uid, b.hash))) throw httpError(403, 'auth_not_verified');
-  const key = pay.deriveKey(uid);
-  return { ok: true, playerId: vkPlayerId(uid), key };
+  if (AUTH_MODE !== 'trust') {
+    const v = await pay.verifyToken(uid, b.hash, clientIp(c.req));
+    if (!v.ok) throw httpError(403, 'auth_not_verified', { reason: v.error });
+  }
+  return { ok: true, playerId: vkPlayerId(uid), key: pay.deriveKey(uid), verified: AUTH_MODE !== 'trust' };
+});
+
+/* --- Пикабу Игры: единый аккаунт. Клиент присылает подписанные данные игрока (JWT), сервер проверяет подпись ключом игры
+   и выдаёт ключ игрока, одинаковый на всех устройствах. Гостей (isAuthorized=false) не трогаем: у них прежняя привязка к устройству. --- */
+route('POST', /^\/auth\/pikabu$/, async c => {
+  if (!pkb.configured()) throw httpError(503, 'auth_not_configured');
+  const b = await c.json();
+  const payload = pkb.verifySigned(String(b.signedData || ''));
+  if (!payload) throw httpError(403, 'auth_not_verified');
+  const id = String(payload.id || '');
+  if (!store.validPlayerId(id)) throw httpError(400, 'bad_player_id');
+  if (!payload.isAuthorized) return { ok: true, guest: true, playerId: id };
+  const key = pkb.deriveKey(id);
+  await store.forceBindKey(id, key);
+  return { ok: true, playerId: id, key };
 });
 
 /* --- облачные сохранения --- */

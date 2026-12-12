@@ -39,6 +39,25 @@ function signParams(params) {
 }
 const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 
+/* ---------- GAS: проверка одноразового токена игрока (getAuthToken) ---------- */
+/** GET https://vkplay.ru/app/[GMRID]/gas?uid&hash&ip&sign — подпись по всем параметрам + appid (как в уведомлении о платеже).
+ *  Токен одноразовый: повторная проверка того же hash даёт ошибку, поэтому клиент берёт новый токен при каждом запуске. */
+async function verifyToken(uid, hash, ip) {
+  if (!SECRET) return { ok: false, error: 'not_configured' };
+  if (!/^\d{1,20}$/.test(String(uid || '')) || !hash || String(hash).length > 200) return { ok: false, error: 'bad_token' };
+  const params = { uid: String(uid), hash: String(hash), ip: ipv4(ip) || '0.0.0.0' };
+  const sign = signParams(Object.assign({ appid: GMRID }, params));
+  const qs = Object.keys(params).map(k => k + '=' + encodeURIComponent(params[k])).join('&') + '&sign=' + sign;
+  let data;
+  try {
+    const res = await fetch(API + '/app/' + GMRID + '/gas?' + qs, { signal: AbortSignal.timeout(10000) });
+    data = await res.json();
+  } catch (e) { return { ok: false, error: 'gas_unreachable' }; }
+  if (data && data.status === 'ok') return { ok: true };
+  console.warn('[gas] отказ:', JSON.stringify(data).slice(0, 200));
+  return { ok: false, error: String((data && data.errmsg) || 'gas_error').slice(0, 80) };
+}
+
 /* ---------- Заказы (в памяти + Supabase, таблица orders) ---------- */
 const orders = new Map();      // orderId -> { id, playerId, vkUid, product, amount, status, tid, createdAt, paidAt, ackAt }
 const tids = new Map();        // tid -> orderId (идемпотентность уведомлений)
@@ -136,4 +155,4 @@ function orderStatus(playerId, orderId) {
   return { orderId: o.id, status: o.status, productId: o.product };
 }
 
-module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, deriveKey, CATALOG, configured: () => !!SECRET, GMRID };
+module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, deriveKey, verifyToken, CATALOG, configured: () => !!SECRET, GMRID };
