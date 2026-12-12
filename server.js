@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const store = require('./store');
 const pay = require('./pay');
 const pkb = require('./pkb');
+const vk = require('./vk');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
@@ -44,6 +45,14 @@ function readJson(req, limit) {
       if (!chunks.length) return resolve({});
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')) || {}); } catch (e) { reject(httpError(400, 'bad_json')); }
     });
+    req.on('error', reject);
+  });
+}
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', c => { size += c.length; if (size > limit) { reject(httpError(413, 'body_too_large')); req.destroy(); return; } chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -171,7 +180,7 @@ const lastBattleAt = new Map();
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.4.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.5.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -287,7 +296,11 @@ route('GET', /^\/pay\/status$/, async c => {
    Принадлежность uid подтверждается одноразовым токеном getAuthToken, который проверяет GAS (pay.verifyToken).
    Временный запасной режим VKPLAY_AUTH_MODE=trust отключает проверку — включать только если GAS недоступен. --- */
 const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
-store.setKeyDeriver(id => { const m = /^vkp_(\d{1,20})$/.exec(String(id)); return m && pay.configured() ? pay.deriveKey(m[1]) : null; });
+store.setKeyDeriver(id => {
+  let m = /^vkp_(\d{1,20})$/.exec(String(id)); if (m) return pay.configured() ? pay.deriveKey(m[1]) : null;
+  m = /^vk_(\d{1,20})$/.exec(String(id)); if (m) return vk.configured() ? vk.deriveKey(m[1]) : null;      // VK Games
+  return null;
+});
 route('POST', /^\/auth\/vkplay$/, async c => {
   const b = await c.json(), uid = String(b.uid || '');
   if (!/^\d{1,20}$/.test(uid)) throw httpError(400, 'bad_uid');
@@ -298,6 +311,21 @@ route('POST', /^\/auth\/vkplay$/, async c => {
   }
   return { ok: true, playerId: vkPlayerId(uid), key: pay.deriveKey(uid), verified: AUTH_MODE !== 'trust' };
 });
+
+/* --- VK Games (vk.ru/games): единый аккаунт по подписи параметров запуска и платежи голосами (подробности в vk.js) ---
+   Клиент присылает строку запуска (location.search); сервер проверяет подпись защищённым ключом игры и выдаёт ключ игрока. */
+route('POST', /^\/auth\/vk$/, async c => {
+  if (!vk.configured()) throw httpError(503, 'auth_not_configured');
+  const b = await c.json();
+  const v = vk.verifyLaunchParams(String(b.params || ''));
+  if (!v.ok) throw httpError(403, 'auth_not_verified', { reason: v.reason });
+  return { ok: true, playerId: vk.playerIdOf(v.uid), key: vk.deriveKey(v.uid), platform: v.platform };
+});
+// Уведомления о платежах: POST application/x-www-form-urlencoded, ответ — JSON с кодом 200 (ошибки — в теле, см. vk.js).
+route('POST', /^\/vk\/payments$/, async c => {
+  if (!store.isReady()) return { error: { error_code: 2, error_msg: 'starting', critical: false } };      // VK повторит запрос
+  return vk.onPayment(await c.raw(8 * 1024));
+}, { open: true });
 
 /* --- Пикабу Игры: единый аккаунт. Клиент присылает подписанные данные игрока (JWT), сервер проверяет подпись ключом игры
    и выдаёт ключ игрока, одинаковый на всех устройствах. Гостей (isAuthorized=false) не трогаем: у них прежняя привязка к устройству. --- */
@@ -595,7 +623,7 @@ async function handle(req, res) {
   const u = parseUrl(req);
   const pathname = u.pathname.replace(/\/+$/, '') || '/';
   try {
-    if (rateLimited(clientIp(req), req.method !== 'GET')) throw httpError(429, 'too_many_requests');
+    if (pathname !== '/vk/payments' && rateLimited(clientIp(req), req.method !== 'GET')) throw httpError(429, 'too_many_requests');   // уведомления VK подписаны и приходят с адресов VK — не ограничиваем
     const key = req.headers['x-player-key'] ? String(req.headers['x-player-key']).slice(0, 128) : '';
     for (const r of routes) {
       if (r.method !== req.method) continue;
@@ -603,7 +631,7 @@ async function handle(req, res) {
       if (!m) continue;
       if (!r.opts.open && !store.isReady()) return send(res, 503, { ok: false, error: 'starting', retryAfter: 5 }, { 'Retry-After': '5' });
       let cached = null;
-      const ctx = { req, res, u, m, key, json: (limit) => cached || (cached = readJson(req, limit || 64 * 1024)) };
+      const ctx = { req, res, u, m, key, json: (limit) => cached || (cached = readJson(req, limit || 64 * 1024)), raw: (limit) => readRaw(req, limit || 16 * 1024) };
       return send(res, 200, await r.fn(ctx));
     }
     throw httpError(404, 'not_found');

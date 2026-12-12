@@ -138,6 +138,19 @@ async function onNotification(q) {
   return { status: 'ok' };
 }
 
+/** Заказ внешней платформы (VK Games): id задаёт платформа, подпись уведомления уже проверена вызывающим кодом. Идемпотентно по o.id. */
+async function recordExternalOrder(o) {
+  orders.set(o.id, o);
+  if (o.tid) tids.set(o.tid, o.id);
+  await save(o);
+}
+const getOrder = id => orders.get(String(id)) || null;
+/** Был ли у игрока оплачен этот товар (возвращённые заказы не считаются). */
+function ownsHero(playerId, productId) {
+  for (const o of orders.values()) if (o.playerId === playerId && o.product === productId && (o.status === 'paid' || o.status === 'delivered')) return true;
+  return false;
+}
+
 function pending(playerId) {
   const list = [];
   for (const o of orders.values()) if (o.playerId === playerId && o.status === 'paid') list.push({ orderId: o.id, productId: o.product, tid: o.tid });
@@ -155,4 +168,4 @@ function orderStatus(playerId, orderId) {
   return { orderId: o.id, status: o.status, productId: o.product };
 }
 
-module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, signParams, deriveKey, verifyToken, CATALOG, configured: () => !!SECRET, GMRID };
+module.exports = { load, createOrder, onNotification, pending, ack, orderStatus, recordExternalOrder, getOrder, ownsHero, signParams, deriveKey, verifyToken, CATALOG, configured: () => !!SECRET, GMRID };
