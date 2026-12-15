@@ -239,7 +239,7 @@ route('GET', /^\/admin\/combat-audit$/, async c => {
 route('POST', /^\/event-attempt$/, async c => {
   const b = await c.json(), pid = String(b.playerId || '');
   store.requireStrongAuth(pid, c.key);
-  const start = Date.UTC(2026,11,14,3), end = Date.UTC(2027,0,13,3);
+  const start = Date.UTC(2026,11,14,3), end = Date.UTC(2027,1,13,3);
   if (b.eventId !== 'snow1' || !/^[a-f0-9-]{36}$/.test(b.attemptId || '') || !Number.isInteger(b.startedAt) || b.startedAt < start || b.startedAt >= end || b.startedAt > Date.now()+60000 || !['free','paid'].includes(b.kind) || !['start','finish'].includes(b.phase) || !Number.isInteger(b.waves) || b.waves < 0 || b.waves > 30) throw httpError(400,'bad_attempt');
   if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
   let points = 0; for(let n=1;n<=b.waves;n++) points += Math.round(10*Math.pow(1.08,n-1)) + ({10:50,20:150,30:400}[n]||0);
