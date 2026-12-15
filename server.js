@@ -225,6 +225,17 @@ const keyOk = (given, expected) => {
   return crypto.timingSafeEqual(a, b);
 };
 const eventDb = require('./supabase');
+// Persistent audit: observations are not proof of cheating.
+async function auditCombat(data) {
+  if (!eventDb.enabled) throw httpError(503, 'audit_storage_unavailable');
+  await eventDb.upsert('combat_audit', [{id: crypto.randomUUID(), data: {...data, ts: Date.now()}}]);
+}
+route('GET', /^\/admin\/combat-audit$/, async c => {
+  if (!keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
+  if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
+  const rows = await eventDb.selectAll('combat_audit','id,data');
+  return {ok:true, records:rows.map(r=>({...r.data,id:r.id})).sort((a,b)=>b.ts-a.ts)};
+});
 route('POST', /^\/event-attempt$/, async c => {
   const b = await c.json(), pid = String(b.playerId || '');
   store.requireStrongAuth(pid, c.key);
@@ -233,7 +244,17 @@ route('POST', /^\/event-attempt$/, async c => {
   if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
   let points = 0; for(let n=1;n<=b.waves;n++) points += Math.round(10*Math.pow(1.08,n-1)) + ({10:50,20:150,30:400}[n]||0);
   const data = {playerId:pid, attemptId:b.attemptId, startedAt:b.startedAt, day:Math.floor((b.startedAt-start)/86400000)+1, kind:b.kind, phase:b.phase, waves:b.phase==='finish'?b.waves:null, points:b.phase==='finish'?points:null};
-  await eventDb.upsert('event_attempts',[{id:pid+':'+b.attemptId+':'+b.phase,data}]);
+  const base = pid+':'+b.attemptId;
+  const previous = await eventDb.selectOne('event_attempts',base+':'+b.phase,'data');
+  if (previous) return {ok:true, duplicate:true};
+  if (b.phase === 'finish') {
+    const initial = await eventDb.selectOne('event_attempts',base+':start','data');
+    const reasons = [];
+    if (!initial) reasons.push('missing_start');
+    else if (initial.data.startedAt !== b.startedAt || initial.data.kind !== b.kind) reasons.push('start_mismatch');
+    if (reasons.length) await auditCombat({mode:'event',playerId:pid,attemptId:b.attemptId,waves:b.waves,points,reasons,status:'review'});
+  }
+  await eventDb.upsert('event_attempts',[{id:base+':'+b.phase,data}]);
   return {ok:true};
 });
 route('GET', /^\/admin\/event-attempts$/, async c => {
@@ -559,19 +580,28 @@ route('GET', /^\/clans\/([^/]+)$/, async c => {
 route('POST', /^\/clans\/([^/]+)\/battle$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
   const b = await c.json(), player = playerOf(b);
-  store.requireAuth(player.id, c.key);
-  const txId = String(b.txId || '').slice(0, 80) || ('boss_battle_' + Date.now() + '_' + player.id);
-  if (!store.markTx(txId)) {
-    return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id), reward: { dealt: 0, sparks: 0, ore: 0, gems: 0, xp: 0, cc: 0, items: [], notes: [], duplicate: true } };
-  }
-  const fled = !!b.fled;
-  if (!fled && clan.bossDefeatedThisWeek) throw httpError(409, 'boss_defeated');
-  const now = Date.now();
-  if (now - (lastBattleAt.get(player.id) || 0) < BATTLE_MIN_INTERVAL_MS) throw httpError(429, 'too_fast');
-  lastBattleAt.set(player.id, now); if (lastBattleAt.size > 20000) lastBattleAt.clear();
-  const member = memberForAction(clan, player);
-  let dealt = Math.max(0, Math.round(+b.dealt || 0));
-  dealt = Math.min(dealt, MAX_DAMAGE_PER_BATTLE, Math.max(0, clan.bossHp));
+  store.requireStrongAuth(player.id, c.key);
+  if (!clan.members.some(m=>m.id===player.id)) throw httpError(403,'not_member');
+  const txId = String(b.txId || '').slice(0,80);
+  if (!txId) throw httpError(400,'missing_tx');
+  const fled = !!b.fled, now = Date.now(), profile = store.getPlayer(player.id);
+  const raw = b.dealt, reasons = [];
+  const invalid = !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_DAMAGE_PER_BATTLE;
+  if (invalid) reasons.push('invalid_damage');
+  if (raw === MAX_DAMAGE_PER_BATTLE) reasons.push('damage_at_cap');
+  if (now - (lastBattleAt.get(player.id)||0) < BATTLE_MIN_INTERVAL_MS) reasons.push('too_fast');
+  const telemetry = b.telemetry && typeof b.telemetry === 'object' ? b.telemetry : null;
+  if (!telemetry) reasons.push('missing_telemetry');
+  const rejected = invalid || reasons.includes('too_fast');
+  let dealt = 0;
+  await auditCombat({mode:'clan',playerId:player.id,name:profile?.name,clanId:clan.id,clanName:clan.name,txId,power:profile?.power,heroLevels:profile?.heroLevels,claimed:typeof raw==='number'&&Number.isFinite(raw)?raw:null,accepted:rejected?0:null,bossHpBefore:clan.bossHp,fled,telemetry,reasons,status:rejected?'rejected':reasons.length?'review':'unverified'});
+  if (rejected) throw httpError(400,'invalid_battle_result');
+  if (!fled && clan.bossDefeatedThisWeek) throw httpError(409,'boss_defeated');
+  if (!store.markTx('boss:'+player.id+':'+txId)) return {ok:true,duplicate:true,clan:store.publicClan(clan,player.id),reward:{dealt:0,duplicate:true}};
+  if (Date.now() - (lastBattleAt.get(player.id)||0) < BATTLE_MIN_INTERVAL_MS) throw httpError(429,'too_fast');
+  dealt = Math.min(raw,Math.max(0,clan.bossHp));
+  lastBattleAt.set(player.id, Date.now());
+  const member = memberForAction(clan, profile || {id:player.id});
   const reward = { dealt, sparks: 0, ore: 0, gems: 0, xp: CLAN_FIGHT_XP, cc: CLAN_FIGHT_CC, items: [], notes: [], win: false };
   let defeated = false;
   if (!fled && dealt > 0) {
@@ -593,6 +623,7 @@ route('POST', /^\/clans\/([^/]+)\/battle$/, async c => {
   }
   store.touchClan(clan.id);
   broadcast(clan, { kind: 'battle', playerName: member.name, dealt, defeated });
+  await auditCombat({mode:'clan_result',playerId:player.id,txId,accepted:fled?0:dealt,bossHpAfter:clan.bossHp,reward, status:'applied',reasons:[]}).catch(e=>console.error('[audit result]',e.message));
   return { ok: true, clan: store.publicClan(clan, player.id), reward };
 });
 route('POST', /^\/clans\/([^/]+)\/donate$/, async c => {
