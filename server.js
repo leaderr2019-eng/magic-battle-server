@@ -224,6 +224,25 @@ const keyOk = (given, expected) => {
   const a = crypto.createHash('sha256').update(String(given)).digest(), b = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(a, b);
 };
+const eventDb = require('./supabase');
+route('POST', /^\/event-attempt$/, async c => {
+  const b = await c.json(), pid = String(b.playerId || '');
+  store.requireStrongAuth(pid, c.key);
+  const start = Date.UTC(2026,11,14,3), end = Date.UTC(2027,0,13,3);
+  if (b.eventId !== 'snow1' || !/^[a-f0-9-]{36}$/.test(b.attemptId || '') || !Number.isInteger(b.startedAt) || b.startedAt < start || b.startedAt >= end || b.startedAt > Date.now()+60000 || !['free','paid'].includes(b.kind) || !['start','finish'].includes(b.phase) || !Number.isInteger(b.waves) || b.waves < 0 || b.waves > 30) throw httpError(400,'bad_attempt');
+  if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
+  let points = 0; for(let n=1;n<=b.waves;n++) points += Math.round(10*Math.pow(1.08,n-1)) + ({10:50,20:150,30:400}[n]||0);
+  const data = {playerId:pid, attemptId:b.attemptId, startedAt:b.startedAt, day:Math.floor((b.startedAt-start)/86400000)+1, kind:b.kind, phase:b.phase, waves:b.phase==='finish'?b.waves:null, points:b.phase==='finish'?points:null};
+  await eventDb.upsert('event_attempts',[{id:pid+':'+b.attemptId+':'+b.phase,data}]);
+  return {ok:true};
+});
+route('GET', /^\/admin\/event-attempts$/, async c => {
+  if (!keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
+  if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
+  const rows = await eventDb.selectAll('event_attempts','id,data'), attempts = new Map();
+  for(const row of rows){const a=row.data,k=a.playerId+':'+a.attemptId; if(!attempts.has(k)||a.phase==='finish') attempts.set(k,a);}
+  return {ok:true, attempts:Array.from(attempts.values())};
+});
 /** Поддержка: сбросить привязку устройства игрока (только по ключу админки). */
 route('POST', /^\/admin\/unbind$/, async c => {
   if (!ANALYTICS_KEY) throw httpError(403, 'admin_disabled');
