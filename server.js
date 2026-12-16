@@ -370,15 +370,16 @@ route('POST', /^\/vk\/payments$/, async c => {
 /* --- Пикабу Игры: единый аккаунт. Клиент присылает подписанные данные игрока (JWT), сервер проверяет подпись ключом игры
    и выдаёт ключ игрока, одинаковый на всех устройствах. Гостей (isAuthorized=false) не трогаем: у них прежняя привязка к устройству. --- */
 route('POST', /^\/auth\/pikabu$/, async c => {
-  if (!pkb.configured()) throw httpError(503, 'auth_not_configured');
+  if (!pkb.configured()) { console.warn('[pkb-auth] auth_not_configured'); throw httpError(503, 'auth_not_configured'); }
   const b = await c.json();
   const payload = pkb.verifySigned(String(b.signedData || ''));
-  if (!payload) throw httpError(403, 'auth_not_verified');
+  if (!payload) { console.warn('[pkb-auth] auth_not_verified'); throw httpError(403, 'auth_not_verified'); }
   const id = String(payload.id || '');
   if (!store.validPlayerId(id)) throw httpError(400, 'bad_player_id');
   if (!payload.isAuthorized) return { ok: true, guest: true, playerId: id };
   const key = pkb.deriveKey(id);
   await store.forceBindKey(id, key);
+  console.info('[pkb-auth] verified');
   return { ok: true, playerId: id, key };
 });
 
