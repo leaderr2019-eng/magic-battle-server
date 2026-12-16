@@ -493,6 +493,7 @@ async function putSaveLocked(playerId, key, body) {
   const data = body && body.data;
   if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
+  delete data._yooHeroes;
   const score = clampInt(body.score, 0, 1e9, 0);
   const meta = saveMeta.get(playerId);
   if (meta) {
@@ -507,6 +508,10 @@ async function putSaveLocked(playerId, key, body) {
       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
       if (old.data && old.data._yooCreditRev != null) { if (Number(data._yooCreditRev)!==Number(old.data._yooCreditRev)) throw httpError(409,'stale',{rev:meta.rev}); data._yooCreditRev=old.data._yooCreditRev; }
       else delete data._yooCreditRev;
+      if (Array.isArray(old.data?._yooHeroes)) {
+        if (!Array.isArray(data.unlocked) || !old.data._yooHeroes.every(h => data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
+        data._yooHeroes=old.data._yooHeroes;
+      }
     }
     const ev = old && old.data && old.data.ev;
     if (ev && ev.id === 'snow1' && (ev.pts || ev.runs || ev.bought || ev.freeUsed || ev.lvl)) {

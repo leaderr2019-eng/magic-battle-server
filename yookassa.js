@@ -17,12 +17,15 @@ async function create(playerId, productId, key, id) {
   store.requireStrongAuth(playerId,key);
   if (!await store.getSave(playerId,key)) throw httpError(409,'cloud_save_required');
   const prod = Object.hasOwn(CATALOG,productId) && CATALOG[productId];
-  if (!prod || prod.kind !== 'gems') throw httpError(400,'bad_product');
+  if (!prod || !['gems','hero'].includes(prod.kind)) throw httpError(400,'bad_product');
   const returnUrl = new URL(process.env.YOOKASSA_RETURN_URL || '');
   if (returnUrl.protocol !== 'https:') throw httpError(503,'bad_return_url');
-  const o = await db.rpc('yookassa_reserve_order',{order_id:id,order_data:{id,playerId,productId,amount:prod.amount,gems:prod.gems,status:'created',createdAt:Date.now(),returnUrl:returnUrl.href}});
+  let o;
+  try { o = await db.rpc('yookassa_reserve_order',{order_id:id,order_data:{id,playerId,productId,amount:prod.amount,kind:prod.kind,gems:prod.gems,hero:prod.hero,status:'created',createdAt:Date.now(),returnUrl:returnUrl.href}}); } catch(e) { if (/already_owned/.test(e.message)) throw httpError(409,'already_owned'); throw e; }
   if (o.playerId !== playerId || o.productId !== productId) throw httpError(409,'order_mismatch');
-  if (o.paymentId) { const p=await request('payments/'+o.paymentId); return {orderId:id,url:p.confirmation?.confirmation_url}; }
+  id = o.id;
+  if (!uuid(id)) throw httpError(409,'order_mismatch');
+  if (o.paymentId) { const p=await request('payments/'+o.paymentId); await verify(o.paymentId); return {orderId:id,url:p.status==='pending'?p.confirmation?.confirmation_url:undefined}; }
   if (Date.now()-o.createdAt > 23*3600000) throw httpError(409,'order_expired');
   const p = await request('payments',{amount:{value:o.amount.toFixed(2),currency:'RUB'},capture:true,description:prod.description,confirmation:{type:'redirect',return_url:o.returnUrl},metadata:{orderId:id}},id);
   await db.rpc('yookassa_record_verified',{order_id:id,payment_id:p.id,payment_status:'pending',refund_data:null});
@@ -35,7 +38,7 @@ async function status(playerId,key,id) {
   if (!row || row.data.playerId!==playerId) throw httpError(404,'order_not_found');
   if (row.data.paymentId && !['delivered','canceled'].includes(row.data.status)) await verify(row.data.paymentId);
   const latest=(await db.selectOne('yookassa_orders',id,'data')).data;
-  return {status:latest.status,deliveryRev:latest.deliveryRev||null};
+  return {status:latest.status,deliveryRev:latest.deliveryRev||null,refunded:Object.keys(latest.refunds||{}).length>0};
 }
 // Notifications are hints only. Fetch authoritative objects using merchant credentials.
 const uuid = v => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
