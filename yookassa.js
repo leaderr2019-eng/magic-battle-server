@@ -72,4 +72,15 @@ async function webhook(b) {
   return {ok:true,ignored:true};
 }
 async function list(){ if(!db.enabled) throw httpError(503,'storage_required'); return (await db.selectAll('yookassa_orders','data')).map(r=>r.data); }
-module.exports={create,status,verify,list,webhook};
+function receiptUrl(v) {
+  try { const u=new URL(v); return u.protocol==='https:' && u.hostname==='lknpd.nalog.ru' && !u.port && !u.username && !u.password && /^\/api\/v1\/receipt\/[^/]+\/[^/]+\/(print|json)\/?$/.test(u.pathname) && !u.search && !u.hash ? u.href : null; } catch (_) { return null; }
+}
+async function history(playerId,key,offset=0) {
+  const auth=store.authPlayer(playerId,key);
+  if (!key || !auth.ok || (!auth.bound && !store.players.get(playerId)?.keyHash)) throw httpError(403,'auth_required');
+  if (!await store.getSave(playerId,key)) throw httpError(403,'auth_required');
+  if (!Number.isInteger(offset)||offset<0||offset>100000) throw httpError(400,'bad_offset');
+  const rows=await db.rpc('yookassa_player_history',{player_id:playerId,page_offset:offset});
+  return {list:rows.slice(0,50).map(o=>({...o,receiptUrl:receiptUrl(o.receiptUrl)})),more:rows.length>50};
+}
+module.exports={create,status,verify,list,webhook,history,receiptUrl};

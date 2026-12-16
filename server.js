@@ -315,6 +315,10 @@ route('POST', /^\/api\/yookassa\/status$/, async c => {
   const b=await c.json(4096);
   return yoo.status(String(b.playerId||''),c.key,b.orderId);
 });
+route('POST', /^\/api\/yookassa\/history$/, async c => {
+  const b=await c.json(4096);
+  return yoo.history(String(b.playerId||''),c.key,b.offset);
+});
 route('POST', /^\/api\/yookassa\/webhook$/, async c => yoo.webhook(await c.json(32 * 1024)));
 route('GET', /^\/admin\/yookassa-orders$/, async c => {
   if (!ANALYTICS_KEY || !keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
@@ -325,7 +329,8 @@ route('POST', /^\/admin\/yookassa-receipt$/, async c => {
   if (!ANALYTICS_KEY || !keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
   const b = await c.json(4096);
   if (typeof b.orderId !== 'string' || !/^[a-f0-9-]{36}$/i.test(b.orderId) || typeof b.ref !== 'string' || !b.ref.trim() || b.ref.length > 300) throw httpError(400,'bad_receipt');
-  return require('./supabase').rpc('yookassa_mark_receipt',{order_id:b.orderId,receipt_ref:b.ref.trim()});
+  if (!yoo.receiptUrl(b.ref.trim())) throw httpError(400,'bad_receipt_url');
+  return require('./supabase').rpc('yookassa_attach_receipt',{order_id:b.orderId,receipt_url:b.ref.trim()});
 });
 
 /* --- VK Play: платежи (подробности в pay.js) --- */
