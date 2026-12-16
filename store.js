@@ -477,7 +477,14 @@ async function getSave(playerId, key) {
   if (!row || !row.data) return null;
   return { rev: meta.rev, score: meta.score, updatedAt: meta.updatedAt, data: row.data };
 }
+const saveWrites = new Map();
 async function putSave(playerId, key, body) {
+  const previous = saveWrites.get(playerId) || Promise.resolve();
+  const task = previous.catch(()=>{}).then(()=>putSaveLocked(playerId,key,body));
+  saveWrites.set(playerId,task);
+  try { return await task; } finally { if(saveWrites.get(playerId)===task) saveWrites.delete(playerId); }
+}
+async function putSaveLocked(playerId, key, body) {
   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
   if (!validPlayerId(playerId)) throw httpError(400, 'bad_player_id');
   if (!key || String(key).length < 16) throw httpError(403, 'auth_required');
@@ -492,6 +499,13 @@ async function putSave(playerId, key, body) {
     if (dh) { if (!sameHash(dh, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); } }
     else if (meta.keyHash && !sameHash(meta.keyHash, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }   // пустой keyHash = привязку сбросил администратор — новый ключ закрепится ниже
     // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
+    if (body.baseRev != null && Number(body.baseRev) !== meta.rev) throw httpError(409, 'stale', {score:meta.score,rev:meta.rev});
+    const old = await backend.selectOne('saves', playerId, 'data');
+    const ev = old && old.data && old.data.ev;
+    if (ev && ev.id === 'snow1' && (ev.pts || ev.runs || ev.bought || ev.freeUsed || ev.lvl)) {
+      const next = data.ev;
+      if (body.baseRev == null || !next || next.id !== ev.id || (+next.pts||0)<(+ev.pts||0) || (+next.lvl||0)<(+ev.lvl||0) || (+next.runs||0)<(+ev.runs||0)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
+    }
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
   const rev = meta ? meta.rev + 1 : 1;
