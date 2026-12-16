@@ -473,8 +473,9 @@ async function getSave(playerId, key) {
     meta.keyHash = hashKey(key);
     await backend.upsert('saves', [{ id: playerId, key_hash: meta.keyHash }]);
   } else if (!sameHash(meta.keyHash, hashKey(key))) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }
-  const row = await backend.selectOne('saves', playerId, 'data');
+  const row = await backend.selectOne('saves', playerId, 'data,rev,score,updated_at');
   if (!row || !row.data) return null;
+  Object.assign(meta, {rev: row.rev, score: row.score, updatedAt: Date.parse(row.updated_at)||0});
   return { rev: meta.rev, score: meta.score, updatedAt: meta.updatedAt, data: row.data };
 }
 const saveWrites = new Map();
@@ -499,8 +500,14 @@ async function putSaveLocked(playerId, key, body) {
     if (dh) { if (!sameHash(dh, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); } }
     else if (meta.keyHash && !sameHash(meta.keyHash, h)) { noteAuthFail(playerId, 'bad_key'); throw httpError(403, 'bad_key'); }   // пустой keyHash = привязку сбросил администратор — новый ключ закрепится ниже
     // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
-    if (body.baseRev != null && Number(body.baseRev) !== meta.rev) throw httpError(409, 'stale', {score:meta.score,rev:meta.rev});
-    const old = await backend.selectOne('saves', playerId, 'data');
+
+    const old = await backend.selectOne('saves', playerId, 'data,rev,score,updated_at');
+    if (old) {
+      Object.assign(meta,{rev:old.rev,score:old.score,updatedAt:Date.parse(old.updated_at)||0});
+      if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
+      if (old.data && old.data._yooCreditRev != null) { if (Number(data._yooCreditRev)!==Number(old.data._yooCreditRev)) throw httpError(409,'stale',{rev:meta.rev}); data._yooCreditRev=old.data._yooCreditRev; }
+      else delete data._yooCreditRev;
+    }
     const ev = old && old.data && old.data.ev;
     if (ev && ev.id === 'snow1' && (ev.pts || ev.runs || ev.bought || ev.freeUsed || ev.lvl)) {
       const next = data.ev;
@@ -509,7 +516,7 @@ async function putSaveLocked(playerId, key, body) {
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
   const rev = meta ? meta.rev + 1 : 1;
-  await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]);   // сквозная запись
+  try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
   return { rev, score };
 }

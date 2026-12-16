@@ -11,19 +11,31 @@ async function request(path, body, id) {
   if (!res.ok) throw httpError(502,'yookassa_error');
   return res.json();
 }
-const save = o => db.upsert('yookassa_orders',[{id:o.id,data:o}]);
-async function create(playerId, productId, key) {
-  if (!enabled()) throw httpError(503,'yookassa_disabled');
+async function create(playerId, productId, key, id) {
+  if (!enabled() || process.env.YOOKASSA_DELIVERY_ENABLED !== 'true') throw httpError(503,'yookassa_disabled');
+  if (!uuid(id)) throw httpError(400,'bad_order');
   store.requireStrongAuth(playerId,key);
   if (!await store.getSave(playerId,key)) throw httpError(409,'cloud_save_required');
   const prod = Object.hasOwn(CATALOG,productId) && CATALOG[productId];
   if (!prod || prod.kind !== 'gems') throw httpError(400,'bad_product');
-  const id = crypto.randomUUID();
-  const o = {id,playerId,productId,amount:prod.amount,gems:prod.gems,status:'created',createdAt:Date.now()};
-  await save(o);
-  const p = await request('payments',{amount:{value:prod.amount.toFixed(2),currency:'RUB'},capture:true,description:prod.description,confirmation:{type:'redirect',return_url:process.env.YOOKASSA_RETURN_URL},metadata:{orderId:id}},id);
-  o.paymentId=p.id; await save(o);
+  const returnUrl = new URL(process.env.YOOKASSA_RETURN_URL || '');
+  if (returnUrl.protocol !== 'https:') throw httpError(503,'bad_return_url');
+  const o = await db.rpc('yookassa_reserve_order',{order_id:id,order_data:{id,playerId,productId,amount:prod.amount,gems:prod.gems,status:'created',createdAt:Date.now(),returnUrl:returnUrl.href}});
+  if (o.playerId !== playerId || o.productId !== productId) throw httpError(409,'order_mismatch');
+  if (o.paymentId) { const p=await request('payments/'+o.paymentId); return {orderId:id,url:p.confirmation?.confirmation_url}; }
+  if (Date.now()-o.createdAt > 23*3600000) throw httpError(409,'order_expired');
+  const p = await request('payments',{amount:{value:o.amount.toFixed(2),currency:'RUB'},capture:true,description:prod.description,confirmation:{type:'redirect',return_url:o.returnUrl},metadata:{orderId:id}},id);
+  await db.rpc('yookassa_record_verified',{order_id:id,payment_id:p.id,payment_status:'pending',refund_data:null});
   return {orderId:id,url:p.confirmation?.confirmation_url};
+}
+async function status(playerId,key,id) {
+  store.requireStrongAuth(playerId,key);
+  if (!uuid(id)) throw httpError(400,'bad_order');
+  const row=await db.selectOne('yookassa_orders',id,'data');
+  if (!row || row.data.playerId!==playerId) throw httpError(404,'order_not_found');
+  if (row.data.paymentId && !['delivered','canceled'].includes(row.data.status)) await verify(row.data.paymentId);
+  const latest=(await db.selectOne('yookassa_orders',id,'data')).data;
+  return {status:latest.status,deliveryRev:latest.deliveryRev||null};
 }
 // Notifications are hints only. Fetch authoritative objects using merchant credentials.
 const uuid = v => typeof v === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
@@ -46,7 +58,9 @@ async function verify(paymentId, refundId) {
     refund={id:r.id,amount:r.amount.value};
   }
   const status=p.status==='succeeded' && p.paid===true?'paid_verified':p.status==='canceled'?'canceled':'pending';
-  return db.rpc('yookassa_record_verified',{order_id:id,payment_id:p.id,payment_status:status,refund_data:refund});
+  const result = await db.rpc('yookassa_record_verified',{order_id:id,payment_id:p.id,payment_status:status,refund_data:refund});
+  if (enabled() && process.env.YOOKASSA_DELIVERY_ENABLED === 'true' && result.status === 'paid_verified') return db.rpc('yookassa_deliver',{order_id:id});
+  return result;
 }
 async function webhook(b) {
   if (!b || b.type!=='notification') throw httpError(400,'bad_notification');
@@ -55,4 +69,4 @@ async function webhook(b) {
   return {ok:true,ignored:true};
 }
 async function list(){ if(!db.enabled) throw httpError(503,'storage_required'); return (await db.selectAll('yookassa_orders','data')).map(r=>r.data); }
-module.exports={create,verify,list,webhook};
+module.exports={create,status,verify,list,webhook};
