@@ -75,4 +75,5 @@ async function remove(table, id) {
   await rest('DELETE', table + '?id=eq.' + encodeURIComponent(id), { headers: { Prefer: 'return=minimal' } });
 }
 
-module.exports = { enabled, status, upsert, selectAll, selectOne, remove };
+async function rpc(name, body) { return rest('POST', 'rpc/' + name, {body}); }
+module.exports = { rpc, enabled, status, upsert, selectAll, selectOne, remove };

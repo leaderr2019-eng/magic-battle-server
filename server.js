@@ -304,6 +304,14 @@ route('GET', /^\/analytics$/, async c => {
   return { ok: true, count: list.length, list };
 });
 
+/* YooKassa phase 1: read-only admin ledger; checkout intentionally not exposed. */
+const yoo = require('./yookassa');
+route('POST', /^\/api\/yookassa\/webhook$/, async c => yoo.webhook(await c.json(32 * 1024)));
+route('GET', /^\/admin\/yookassa-orders$/, async c => {
+  if (!ANALYTICS_KEY || !keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
+  return {ok:true, list:await yoo.list()};
+});
+
 /* --- VK Play: платежи (подробности в pay.js) --- */
 // Уведомление об оплате вызывает сервер VK Play (GET, подпись md5). Отвечаем JSON {"status":"ok"}.
 route('GET', /^\/vkplay\/billing$/, async c => pay.onNotification(c.u.searchParams));
