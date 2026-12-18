@@ -240,6 +240,7 @@ function derivedHash(playerId) { const k = keyDeriver && keyDeriver(playerId); r
 function authPlayer(playerId, key) {
   if (!validPlayerId(playerId)) return { ok: false, status: 400, code: 'bad_player_id' };
   const dh = derivedHash(playerId);
+  if (/^ya_/i.test(playerId) && !dh) return {ok:false,status:403,code:'auth_required'};
   if (dh) {
     const h0 = key ? hashKey(key) : null;
     if (!h0) return { ok: false, status: 403, code: 'auth_required' };
@@ -462,6 +463,7 @@ function markTx(txId) {
 /* ---------- Облачные сохранения ---------- */
 async function getSave(playerId, key) {
   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
+  if (/^ya_/i.test(playerId) && !derivedHash(playerId)) throw httpError(403,'auth_required');
   const meta = saveMeta.get(playerId);
   if (!meta) return null;
   if (!key || String(key).length < 16) { noteAuthFail(playerId, 'auth_required'); throw httpError(403, 'auth_required'); }
@@ -490,10 +492,12 @@ async function putSaveLocked(playerId, key, body) {
   if (!validPlayerId(playerId)) throw httpError(400, 'bad_player_id');
   if (!key || String(key).length < 16) throw httpError(403, 'auth_required');
   const h = hashKey(key);
+  if (/^ya_/i.test(playerId)) { const dh=derivedHash(playerId); if(!dh || !sameHash(dh,h)) throw httpError(403,'bad_key'); }
   const data = body && body.data;
   if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
   delete data._yooHeroes;
+  if (/^ya_/i.test(playerId)) delete data._yaHeroes;
   const score = clampInt(body.score, 0, 1e9, 0);
   const meta = saveMeta.get(playerId);
   if (meta) {
@@ -508,6 +512,17 @@ async function putSaveLocked(playerId, key, body) {
       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
       if (old.data && old.data._yooCreditRev != null) { if (Number(data._yooCreditRev)!==Number(old.data._yooCreditRev)) throw httpError(409,'stale',{rev:meta.rev}); data._yooCreditRev=old.data._yooCreditRev; }
       else delete data._yooCreditRev;
+      if (/^ya_/i.test(playerId)) {
+        if (Number(body.baseRev)!==meta.rev) throw httpError(409,'stale',{rev:meta.rev});
+        if (old.data?._yaCreditRev != null) {
+          if (Number(data._yaCreditRev)!==Number(old.data._yaCreditRev)) throw httpError(409,'stale',{rev:meta.rev});
+          data._yaCreditRev=old.data._yaCreditRev;
+        } else delete data._yaCreditRev;
+        if (Array.isArray(old.data?._yaHeroes)) {
+          if(!Array.isArray(data.unlocked) || !old.data._yaHeroes.every(h=>data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
+          data._yaHeroes=old.data._yaHeroes;
+        }
+      }
       if (Array.isArray(old.data?._yooHeroes)) {
         if (!Array.isArray(data.unlocked) || !old.data._yooHeroes.every(h => data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
         data._yooHeroes=old.data._yooHeroes;
@@ -520,6 +535,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
+  if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   const rev = meta ? meta.rev + 1 : 1;
   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });

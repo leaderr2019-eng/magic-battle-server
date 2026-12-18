@@ -12,6 +12,7 @@ const store = require('./store');
 const pay = require('./pay');
 const pkb = require('./pkb');
 const vk = require('./vk');
+const ya = require('./yandex-games');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
@@ -366,6 +367,7 @@ route('GET', /^\/pay\/status$/, async c => {
    Временный запасной режим VKPLAY_AUTH_MODE=trust отключает проверку — включать только если GAS недоступен. --- */
 const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
 store.setKeyDeriver(id => {
+  if (ya.isId(id)) return ya.deriveKey(id);
   let m = /^vkp_(\d{1,20})$/.exec(String(id)); if (m) return pay.configured() ? pay.deriveKey(m[1]) : null;
   m = /^vk_(\d{1,20})$/.exec(String(id)); if (m) return vk.configured() ? vk.deriveKey(m[1]) : null;      // VK Games
   return null;
@@ -410,6 +412,30 @@ route('POST', /^\/auth\/pikabu$/, async c => {
   await store.forceBindKey(id, key);
   console.info('[pkb-auth] verified');
   return { ok: true, playerId: id, key };
+});
+
+/* --- Yandex Games: separate signed authentication and receipt routes --- */
+route('GET', /^\/yandex\/status$/, async () => ya.status());
+route('POST', /^\/auth\/yandex$/, async c => {
+  const b=await c.json(240*1024);
+  const a=ya.auth(b.signature,b.uniqueID);
+  await store.forceBindKey(a.playerId,a.key);
+  return a;
+});
+route('POST', /^\/yandex\/prepare$/, async c => {
+  const b=await c.json(4096);
+  ya.assertKey(b.playerId,c.key);
+  const state=await ya.status();
+  if(!state.available) throw httpError(503,'yandex_not_configured');
+  const s=await store.getSave(b.playerId,c.key);
+  if(!s || s.data.v!==1) throw httpError(409,'save_required');
+  const hero=ya.PRODUCTS[b.productId];
+  if(typeof hero==='string' && (s.data.unlocked||[]).includes(hero)) throw httpError(409,'already_owned');
+  return {ok:true,developerPayload:ya.payloadFor(b.playerId,b.productId)};
+});
+route('POST', /^\/yandex\/reconcile$/, async c => {
+  const b=await c.json(240*1024);
+  return ya.reconcile(b.playerId,c.key,b.signature);
 });
 
 /* --- облачные сохранения --- */
