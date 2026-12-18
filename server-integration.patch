@@ -1,0 +1,106 @@
+--- a/server.js
++++ b/server.js
+@@ -12,6 +12,7 @@
+ const pay = require('./pay');
+ const pkb = require('./pkb');
+ const vk = require('./vk');
++const ya = require('./yandex-games');
+ 
+ const PORT = process.env.PORT || 3000;
+ const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
+@@ -366,6 +367,7 @@
+    Временный запасной режим VKPLAY_AUTH_MODE=trust отключает проверку — включать только если GAS недоступен. --- */
+ const AUTH_MODE = process.env.VKPLAY_AUTH_MODE || '';
+ store.setKeyDeriver(id => {
++  if (ya.isId(id)) return ya.deriveKey(id);
+   let m = /^vkp_(\d{1,20})$/.exec(String(id)); if (m) return pay.configured() ? pay.deriveKey(m[1]) : null;
+   m = /^vk_(\d{1,20})$/.exec(String(id)); if (m) return vk.configured() ? vk.deriveKey(m[1]) : null;      // VK Games
+   return null;
+@@ -410,6 +412,30 @@
+   await store.forceBindKey(id, key);
+   console.info('[pkb-auth] verified');
+   return { ok: true, playerId: id, key };
++});
++
++/* --- Yandex Games: separate signed authentication and receipt routes --- */
++route('GET', /^\/yandex\/status$/, async () => ya.status());
++route('POST', /^\/auth\/yandex$/, async c => {
++  const b=await c.json(240*1024);
++  const a=ya.auth(b.signature,b.uniqueID);
++  await store.forceBindKey(a.playerId,a.key);
++  return a;
++});
++route('POST', /^\/yandex\/prepare$/, async c => {
++  const b=await c.json(4096);
++  ya.assertKey(b.playerId,c.key);
++  const state=await ya.status();
++  if(!state.available) throw httpError(503,'yandex_not_configured');
++  const s=await store.getSave(b.playerId,c.key);
++  if(!s || s.data.v!==1) throw httpError(409,'save_required');
++  const hero=ya.PRODUCTS[b.productId];
++  if(typeof hero==='string' && (s.data.unlocked||[]).includes(hero)) throw httpError(409,'already_owned');
++  return {ok:true,developerPayload:ya.payloadFor(b.playerId,b.productId)};
++});
++route('POST', /^\/yandex\/reconcile$/, async c => {
++  const b=await c.json(240*1024);
++  return ya.reconcile(b.playerId,c.key,b.signature);
+ });
+ 
+ /* --- облачные сохранения --- */
+--- a/store.js
++++ b/store.js
+@@ -240,6 +240,7 @@
+ function authPlayer(playerId, key) {
+   if (!validPlayerId(playerId)) return { ok: false, status: 400, code: 'bad_player_id' };
+   const dh = derivedHash(playerId);
++  if (/^ya_/i.test(playerId) && !dh) return {ok:false,status:403,code:'auth_required'};
+   if (dh) {
+     const h0 = key ? hashKey(key) : null;
+     if (!h0) return { ok: false, status: 403, code: 'auth_required' };
+@@ -462,6 +463,7 @@
+ /* ---------- Облачные сохранения ---------- */
+ async function getSave(playerId, key) {
+   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
++  if (/^ya_/i.test(playerId) && !derivedHash(playerId)) throw httpError(403,'auth_required');
+   const meta = saveMeta.get(playerId);
+   if (!meta) return null;
+   if (!key || String(key).length < 16) { noteAuthFail(playerId, 'auth_required'); throw httpError(403, 'auth_required'); }
+@@ -490,10 +492,12 @@
+   if (!validPlayerId(playerId)) throw httpError(400, 'bad_player_id');
+   if (!key || String(key).length < 16) throw httpError(403, 'auth_required');
+   const h = hashKey(key);
++  if (/^ya_/i.test(playerId)) { const dh=derivedHash(playerId); if(!dh || !sameHash(dh,h)) throw httpError(403,'bad_key'); }
+   const data = body && body.data;
+   if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
+   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
+   delete data._yooHeroes;
++  if (/^ya_/i.test(playerId)) delete data._yaHeroes;
+   const score = clampInt(body.score, 0, 1e9, 0);
+   const meta = saveMeta.get(playerId);
+   if (meta) {
+@@ -508,6 +512,17 @@
+       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
+       if (old.data && old.data._yooCreditRev != null) { if (Number(data._yooCreditRev)!==Number(old.data._yooCreditRev)) throw httpError(409,'stale',{rev:meta.rev}); data._yooCreditRev=old.data._yooCreditRev; }
+       else delete data._yooCreditRev;
++      if (/^ya_/i.test(playerId)) {
++        if (Number(body.baseRev)!==meta.rev) throw httpError(409,'stale',{rev:meta.rev});
++        if (old.data?._yaCreditRev != null) {
++          if (Number(data._yaCreditRev)!==Number(old.data._yaCreditRev)) throw httpError(409,'stale',{rev:meta.rev});
++          data._yaCreditRev=old.data._yaCreditRev;
++        } else delete data._yaCreditRev;
++        if (Array.isArray(old.data?._yaHeroes)) {
++          if(!Array.isArray(data.unlocked) || !old.data._yaHeroes.every(h=>data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
++          data._yaHeroes=old.data._yaHeroes;
++        }
++      }
+       if (Array.isArray(old.data?._yooHeroes)) {
+         if (!Array.isArray(data.unlocked) || !old.data._yooHeroes.every(h => data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
+         data._yooHeroes=old.data._yooHeroes;
+@@ -520,6 +535,7 @@
+     }
+     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
+   }
++  if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
+   const rev = meta ? meta.rev + 1 : 1;
+   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
+   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
