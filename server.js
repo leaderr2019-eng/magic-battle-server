@@ -16,13 +16,12 @@ const ya = require('./yandex-games');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
-const BATTLE_MIN_INTERVAL_MS = process.env.BATTLE_MIN_INTERVAL_MS != null ? +process.env.BATTLE_MIN_INTERVAL_MS : 10000;
 const RATE_GET = +process.env.RATE_GET || 600;     // запросов/мин с одного IP (за мобильным NAT сидят многие игроки)
 const RATE_POST = +process.env.RATE_POST || 300;
 
 // Награды и формулы — как в клиенте (core.js)
 const CLAN_FIGHT_XP = 20, CLAN_FIGHT_CC = 20, CLAN_KILL_XP = 500, CLAN_KILL_CC = 400;
-const CLAN_FIGHT_EXP = 5, CLAN_KILL_EXP = 40, MAX_DAMAGE_PER_BATTLE = 2000000;
+const CLAN_FIGHT_EXP = 5, CLAN_KILL_EXP = 40;
 const CHEST_PTS = [150, 375, 750];                  // MB.CLAN_CHESTS[i].pts
 const { httpError } = store;
 
@@ -175,13 +174,12 @@ function validClanName(raw) {
   if (s.length < 1 || s.length > 20 || !store.CLAN_NAME_RE.test(s)) throw httpError(400, 'bad_name');
   return s;
 }
-const lastBattleAt = new Map();
 
 /* ---------- Маршруты ---------- */
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.5.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.6.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -235,7 +233,12 @@ route('GET', /^\/admin\/combat-audit$/, async c => {
   if (!keyOk(c.req.headers['x-api-key'], ANALYTICS_KEY)) throw httpError(403,'forbidden');
   if (!eventDb.enabled) throw httpError(503,'storage_unavailable');
   const rows = await eventDb.selectAll('combat_audit','id,data');
-  return {ok:true, records:rows.map(r=>({...r.data,id:r.id})).sort((a,b)=>b.ts-a.ts)};
+  const receipts=await eventDb.selectAll('boss_receipts','id,data');
+  const pid=c.u.searchParams.get('playerId');
+  const active=await eventDb.selectAll('boss_active','id,data');
+  const pending=active.map(x=>({id:x.data.id,data:{mode:'clan_start',txId:x.data.id,playerId:x.data.playerId,clanId:x.data.clanId,ts:x.data.startedAt,status:x.data.expiresAt>Date.now()?'active':'expired',heroes:x.data.units.filter(u=>u.side==='hero').map(u=>({key:u.key,atk:u.atk,maxHp:u.maxHp})),reasons:[]}}));
+  const records=rows.concat(receipts.filter(x=>x.data.mode==='clan_result'),pending).map(r=>({...r.data,id:r.id})).filter(r=>!pid||r.playerId===pid).sort((a,b)=>b.ts-a.ts);
+  return {ok:true,records};
 });
 route('POST', /^\/event-attempt$/, async c => {
   const b = await c.json(), pid = String(b.playerId || '');
@@ -286,7 +289,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.4.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.6.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -633,54 +636,121 @@ route('GET', /^\/clans\/([^/]+)$/, async c => {
   const a = vid ? store.authPlayer(vid, c.key) : null;
   return { ok: true, clan: store.publicClan(clan, a && a.ok ? vid : null) };
 });
-route('POST', /^\/clans\/([^/]+)\/battle$/, async c => {
-  const clan = getClanOr404(dec(c.m[1]));
-  const b = await c.json(), player = playerOf(b);
-  store.requireStrongAuth(player.id, c.key);
-  if (!clan.members.some(m=>m.id===player.id)) throw httpError(403,'not_member');
-  const txId = String(b.txId || '').slice(0,80);
-  if (!txId) throw httpError(400,'missing_tx');
-  const fled = !!b.fled, now = Date.now(), profile = store.getPlayer(player.id);
-  const raw = b.dealt, reasons = [];
-  const invalid = !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_DAMAGE_PER_BATTLE;
-  if (invalid) reasons.push('invalid_damage');
-  if (raw === MAX_DAMAGE_PER_BATTLE) reasons.push('damage_at_cap');
-  if (now - (lastBattleAt.get(player.id)||0) < BATTLE_MIN_INTERVAL_MS) reasons.push('too_fast');
-  const telemetry = b.telemetry && typeof b.telemetry === 'object' ? b.telemetry : null;
-  if (!telemetry) reasons.push('missing_telemetry');
-  const rejected = invalid || reasons.includes('too_fast');
-  let dealt = 0;
-  await auditCombat({mode:'clan',playerId:player.id,name:profile?.name,clanId:clan.id,clanName:clan.name,txId,power:profile?.power,heroLevels:profile?.heroLevels,claimed:typeof raw==='number'&&Number.isFinite(raw)?raw:null,accepted:rejected?0:null,bossHpBefore:clan.bossHp,fled,telemetry,reasons,status:rejected?'rejected':reasons.length?'review':'unverified'});
-  if (rejected) throw httpError(400,'invalid_battle_result');
-  if (!fled && clan.bossDefeatedThisWeek) throw httpError(409,'boss_defeated');
-  if (!store.markTx('boss:'+player.id+':'+txId)) return {ok:true,duplicate:true,clan:store.publicClan(clan,player.id),reward:{dealt:0,duplicate:true}};
-  if (Date.now() - (lastBattleAt.get(player.id)||0) < BATTLE_MIN_INTERVAL_MS) throw httpError(429,'too_fast');
-  dealt = Math.min(raw,Math.max(0,clan.bossHp));
-  lastBattleAt.set(player.id, Date.now());
-  const member = memberForAction(clan, profile || {id:player.id});
-  const reward = { dealt, sparks: 0, ore: 0, gems: 0, xp: CLAN_FIGHT_XP, cc: CLAN_FIGHT_CC, items: [], notes: [], win: false };
-  let defeated = false;
-  if (!fled && dealt > 0) {
-    reward.sparks = Math.round(dealt / 300);
-    member.bossDmg = (member.bossDmg || 0) + dealt; member.contrib = (member.contrib || 0) + 5;
-    clan.actPts = (clan.actPts || 0) + 5;
-    store.addClanExp(clan, CLAN_FIGHT_EXP);
-    clan.bossHp = Math.max(0, clan.bossHp - dealt);
-    if (clan.bossHp <= 0) {
-      defeated = true; clan.bossDefeatedThisWeek = true; reward.win = true; reward.gems = 200; reward.ore = 200;
-      reward.xp += CLAN_KILL_XP; reward.cc += CLAN_KILL_CC; reward.notes.push('Boss defeated!');
-      store.addClanExp(clan, CLAN_KILL_EXP);
-      clan.bossKillSeq = (clan.bossKillSeq || 0) + 1;
-      if (!Array.isArray(clan.bossRewards)) clan.bossRewards = [];
-      clan.bossRewards.push({ id: 'kill_' + clan.bossKillSeq + '_' + Date.now().toString(36), xp: CLAN_KILL_XP, cc: CLAN_KILL_CC, at: Date.now() });
-      if (clan.bossRewards.length > 8) clan.bossRewards = clan.bossRewards.slice(-8);
-      clan.bossHp = store.BOSS_MAX_HP; clan.bossLvl = store.BOSS_LVL;
-    } else clan.bossHp = Math.max(1, clan.bossHp);
+const bossEngine=require('./boss-engine');
+const bossId = value => {if(typeof value!=='string'||!/^[a-f0-9-]{36}$/.test(value))throw httpError(400,'bad_session_id');return value;};
+async function bossSave(pid,key) {const r=await store.getSave(pid,key);if(!r?.data)throw httpError(409,'cloud_save_required');return r;}
+async function bossReceipt(id,pid) {
+  const row=await eventDb.selectOne('boss_receipts',id,'data');
+  if(row && row.data.playerId!==pid)throw httpError(403,'forbidden');
+  return row?.data||null;
+}
+async function bossActive(pid) {return (await eventDb.selectOne('boss_active',pid,'data'))?.data||null;}
+async function bossCommit(pid,sv,mode,id,session,result,clan) {
+  const data=sv.data;
+  if(JSON.stringify(data).length>400*1024)throw httpError(413,'save_too_large');
+  return store.commitBoss({p_player:pid,p_rev:sv.rev,p_data:data,p_score:Math.max(sv.score||0,bossEngine.score(data)),p_mode:mode,p_id:id,p_session:session||null,p_result:result||null,p_clan:clan||null});
+}
+async function bossResponse(pid,key,receipt,clan) {
+  const latest=await bossSave(pid,key);
+  return {ok:true, reward:receipt.reward, result:receipt.result, receiptId:receipt.id, save:latest, clan:clan?store.publicClan(clan,pid):null};
+}
+route('POST', /^\/clans\/([^/]+)\/battle-start$/, async c=>{
+  const b=await c.json(), pid=playerOf(b).id, id=bossId(b.sessionId);
+  store.requireStrongAuth(pid,c.key);
+  if(!eventDb.enabled)throw httpError(503,'boss_storage_unavailable');
+  if(b.protocol!==bossEngine.MB.CLAN_PROTOCOL)throw httpError(409,'update_required');
+  const clan=getClanOr404(dec(c.m[1]));
+  if(!clan.members.some(m=>m.id===pid))throw httpError(403,'not_member');
+  const sv=await bossSave(pid,c.key), old=await bossActive(pid);
+  if(old && old.expiresAt>Date.now() && old.week===store.mondayKey()) {
+    if(old.clanId!==clan.id)throw httpError(409,'boss_active_other_clan');
+    return {ok:true, session:old, save:sv, resumed:true};
   }
-  store.touchClan(clan.id);
-  broadcast(clan, { kind: 'battle', playerName: member.name, dealt, defeated });
-  await auditCombat({mode:'clan_result',playerId:player.id,txId,accepted:fled?0:dealt,bossHpAfter:clan.bossHp,reward, status:'applied',reasons:[]}).catch(e=>console.error('[audit result]',e.message));
-  return { ok: true, clan: store.publicClan(clan, player.id), reward };
+  if(await bossReceipt(id,pid))throw httpError(409,'session_finished');
+  if(clan.bossDefeatedThisWeek)throw httpError(409,'boss_defeated');
+  if(Number(sv.data.clanLeaveCooldown)>Date.now())throw httpError(409,'clan_cooldown');
+  const session=bossEngine.newSession(sv.data,clan,pid,crypto.randomUUID());
+  bossEngine.start(sv.data,store.mondayKey());
+  await bossCommit(pid,sv,'start',session.id,session,null,null);
+  return {ok:true,session,save:await bossSave(pid,c.key)};
+});
+route('POST', /^\/clans\/([^/]+)\/battle$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  if(b.protocol!==bossEngine.MB.CLAN_PROTOCOL) {
+    await auditCombat({mode:'clan',playerId:pid,clanId:dec(c.m[1]),claimed:Number.isFinite(b.dealt)?b.dealt:null,status:'rejected',reasons:['update_required']}).catch(()=>{});
+    throw httpError(409,'update_required');
+  }
+  const id=bossId(b.sessionId), clanId=dec(c.m[1]);
+  const prior=await bossReceipt(id,pid);
+  if(prior) {if(prior.mode!=='clan_result'||prior.clanId!==clanId)throw httpError(400,'bad_session_id');return bossResponse(pid,c.key,prior,store.getClan(clanId));}
+  const a=await bossActive(pid);
+  if(!a||a.id!==id||a.clanId!==clanId||a.protocol!==b.protocol)throw httpError(409,'session_missing');
+  let replay;
+  try {replay=bossEngine.MB.clanReplay(a,b.actions,b.fled);}
+  catch(e) {await auditCombat({mode:'clan',playerId:pid,clanId,txId:id,status:'rejected',reasons:[e.message]}).catch(()=>{});throw httpError(400,'invalid_battle_result');}
+  const clan=store.getClan(clanId); if(clan)store.tickWeek(clan);
+  const sv=await bossSave(pid,c.key);
+  const valid=!!(clan&&clan.members.some(m=>m.id===pid)&&clan.bossWeek===a.week&&a.expiresAt>Date.now()&&!clan.bossDefeatedThisWeek);
+  const next=valid?bossEngine.clone(clan):null;
+  const dealt=valid?Math.min(replay.dealt,next.bossHp):0;
+  const reward={dealt,sparks:Math.round(dealt/300),ore:0,gems:0,xp:CLAN_FIGHT_XP,cc:CLAN_FIGHT_CC,items:[],notes:[],win:false};
+  if(next&&dealt>0) {
+    const member=next.members.find(m=>m.id===pid);
+    member.bossDmg=(member.bossDmg||0)+dealt;member.contrib=(member.contrib||0)+5;next.actPts=(next.actPts||0)+5;
+    store.addClanExp(next,CLAN_FIGHT_EXP);next.bossHp-=dealt;
+    if(next.bossHp<=0) {
+      next.bossDefeatedThisWeek=true;reward.win=true;reward.gems=200;reward.ore=200;
+      store.addClanExp(next,CLAN_KILL_EXP);next.bossKillSeq=(next.bossKillSeq||0)+1;
+      next.bossRewards=(next.bossRewards||[]).concat({id:'kill_'+id,xp:CLAN_KILL_XP,cc:CLAN_KILL_CC,at:Date.now()}).slice(-8);
+      next.bossHp=store.BOSS_MAX_HP;next.bossLvl=store.BOSS_LVL;
+    }
+  }
+  if(next)next.updatedAt=Date.now();
+  bossEngine.reward(sv.data,a.team,reward,a.seed);
+  const result={mode:'clan_result',id,txId:id,playerId:pid,clanId,clanName:clan?.name,name:store.getPlayer(pid)?.name,ts:Date.now(),startedAt:a.startedAt,durationMs:Date.now()-a.startedAt,rounds:replay.rounds,heroes:replay.heroes,claimed:Number.isSafeInteger(b.dealt)?b.dealt:null,calculated:replay.dealt,accepted:dealt,bossHpBefore:clan?.bossHp,bossHpAfter:next?.bossHp??clan?.bossHp,reason:replay.result,result:replay.result,reward,status:'applied',reasons:valid?[]:['clan_or_week_changed']};
+  if(Number.isSafeInteger(b.dealt)&&b.dealt!==replay.dealt)result.reasons.push('claimed_mismatch');
+  await bossCommit(pid,sv,'finish',id,null,result,next);
+  const updated=store.getClan(clanId);
+  if(updated&&next)broadcast(updated,{kind:'battle',playerName:result.name,dealt,defeated:reward.win});
+  return bossResponse(pid,c.key,result,updated);
+});
+route('POST', /^\/boss\/key$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id,id=bossId(b.sessionId);
+  store.requireStrongAuth(pid,c.key);
+  if(b.protocol!==bossEngine.MB.CLAN_PROTOCOL)throw httpError(409,'update_required');
+  const old=await bossReceipt(id,pid);
+  if(old){if(old.mode!=='key_purchase')throw httpError(400,'bad_session_id');return bossResponse(pid,c.key,old,null);}
+  const sv=await bossSave(pid,c.key);bossEngine.buy(sv.data,store.mondayKey());
+  const receipt={mode:'key_purchase',id,playerId:pid,ts:Date.now(),status:'applied'};
+  await bossCommit(pid,sv,'buy',id,null,receipt,null);
+  return bossResponse(pid,c.key,receipt,null);
+});
+route('POST', /^\/clans\/([^/]+)\/boss-claim$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id,clanId=dec(c.m[1]);
+  store.requireStrongAuth(pid,c.key);
+  if(b.protocol!==bossEngine.MB.CLAN_PROTOCOL||typeof b.rewardId!=='string'||!/^kill_[a-f0-9-]{36}$/.test(b.rewardId))throw httpError(400,'bad_reward');
+  const id='bonus_'+crypto.createHash('sha256').update(pid+'|'+clanId+'|'+b.rewardId).digest('hex');
+  const prior=await bossReceipt(id,pid);if(prior)return bossResponse(pid,c.key,prior,store.getClan(clanId));
+  const clan=getClanOr404(clanId), member=clan.members.find(m=>m.id===pid), r=(clan.bossRewards||[]).find(x=>x.id===b.rewardId);
+  if(!member||!r||member.joinedAt>r.at)throw httpError(403,'not_eligible');
+  const sv=await bossSave(pid,c.key),d=sv.data,k=b.hero;
+  if(!Object.hasOwn(bossEngine.MB.HEROES,k)||!d.unlocked?.includes(k)||!d.heroes?.[k])throw httpError(400,'bad_hero');
+  if(d.clanBossDone?.[r.id])throw httpError(409,'already_claimed');
+  const coinsAlready=d.clanBossPending?.id===r.id&&d.clanBossPending.coinsGiven===true;
+  d.ccoin=(d.ccoin||0)+(coinsAlready?0:CLAN_KILL_CC);bossEngine.MB.grantXp(d,[k],CLAN_KILL_XP);
+  d.clanBossDone={...(d.clanBossDone||{}),[r.id]:true};if(d.clanBossPending?.id===r.id)d.clanBossPending=null;
+  bossEngine.bump(d);
+  const receipt={mode:'clan_bonus',id,playerId:pid,clanId,ts:Date.now(),status:'applied',reward:{xp:CLAN_KILL_XP,cc:CLAN_KILL_CC,hero:k}};
+  await bossCommit(pid,sv,'claim',id,null,receipt,null);
+  return bossResponse(pid,c.key,receipt,clan);
+});
+route('POST', /^\/boss\/recover$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  const a=await bossActive(pid);
+  const receipt=b.sessionId?await bossReceipt(bossId(b.sessionId),pid):null;
+  return {ok:true,session:a&&a.expiresAt>Date.now()?a:null,receipt:receipt?{id:receipt.id,reward:receipt.reward,result:receipt.result}:null,save:await bossSave(pid,c.key)};
 });
 route('POST', /^\/clans\/([^/]+)\/donate$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
@@ -724,6 +794,8 @@ route('POST', /^\/clans\/([^/]+)\/chest$/, async c => {
 });
 
 /* ---------- Диспетчер ---------- */
+let clanQueue=Promise.resolve();
+async function serializedClan(fn) {const previous=clanQueue;let release;clanQueue=new Promise(r=>release=r);await previous;try{return await fn();}finally{release();}}
 async function handle(req, res) {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
   const u = parseUrl(req);
@@ -738,7 +810,10 @@ async function handle(req, res) {
       if (!r.opts.open && !store.isReady()) return send(res, 503, { ok: false, error: 'starting', retryAfter: 5 }, { 'Retry-After': '5' });
       let cached = null;
       const ctx = { req, res, u, m, key, json: (limit) => cached || (cached = readJson(req, limit || 64 * 1024)), raw: (limit) => readRaw(req, limit || 16 * 1024) };
-      return send(res, 200, await r.fn(ctx));
+      const gated=/^\/(clans|boss|players|rating|auth)(\/|$)/.test(pathname);
+      // Read request before acquiring the shared clan lock.
+      if(gated&&req.method==='POST') await ctx.json();
+      return send(res,200,await (gated?serializedClan(()=>r.fn(ctx)):r.fn(ctx)));
     }
     throw httpError(404, 'not_found');
   } catch (e) {

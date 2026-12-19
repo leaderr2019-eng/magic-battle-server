@@ -43,7 +43,7 @@ const dirty = { players: new Set(), clans: new Set(), deletedClans: new Set() };
 let ready = false;
 let savesEnabled = true;
 let loadError = null;
-let flushTimer = null, flushing = false, retryDelay = 0;
+let flushTimer = null, flushing = false, retryDelay = 0, bossCommitBusy = false;
 const stat = { loadedAt: 0, flushes: 0, lastFlushAt: 0, lastFlushError: null, backend: sb.enabled ? 'supabase' : 'file' };
 
 /* ---------- Утилиты ---------- */
@@ -192,7 +192,7 @@ const touchPlayer = id => { dirty.players.add(id); schedule(); };
 const touchClan = id => { const c = clans.get(id); if (c) c.updatedAt = Date.now(); dirty.clans.add(id); schedule(); };
 
 async function flush() {
-  if (flushing || !ready) return;
+  if (flushing || !ready || bossCommitBusy) return;
   flushing = true;
   const pl = [...dirty.players], cl = [...dirty.clans], del = [...dirty.deletedClans];
   dirty.players.clear(); dirty.clans.clear(); dirty.deletedClans.clear();
@@ -396,6 +396,7 @@ function requireRole(clan, playerId, allowed) {
 
 /** Недельный сброс: босс, очки активности, сундуки, MVP прошлой недели. */
 function tickWeek(clan) {
+  if(bossCommitBusy)return false;
   const wk = mondayKey();
   if (clan.bossWeek === wk) return false;
   let top = null;
@@ -528,6 +529,12 @@ async function putSaveLocked(playerId, key, body) {
         data._yooHeroes=old.data._yooHeroes;
       }
     }
+    if (old?.data?._bossRev != null) {
+      if (Number(body.baseRev)!==meta.rev || Number(data._bossRev)!==Number(old.data._bossRev)) throw httpError(409,'stale',{rev:meta.rev});
+      data._bossRev=old.data._bossRev; data.ckeys=old.data.ckeys;
+      const claimed=Object.entries(old.data.clanBossDone||{}).filter(([id,v])=>v===true&&/^kill_[a-f0-9-]{36}$/.test(id));
+      if(claimed.length)data.clanBossDone={...(data.clanBossDone||{}),...Object.fromEntries(claimed)};
+    } else delete data._bossRev;
     const ev = old && old.data && old.data.ev;
     if (ev && ev.id === 'snow1' && (ev.pts || ev.runs || ev.bought || ev.freeUsed || ev.lvl)) {
       const next = data.ev;
@@ -535,6 +542,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   }
+  if (!meta) delete data._bossRev;
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   const rev = meta ? meta.rev + 1 : 1;
   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
@@ -543,6 +551,31 @@ async function putSaveLocked(playerId, key, body) {
 }
 
 
+async function commitBoss(args) {
+  if (!sb.enabled) throw httpError(503,'boss_storage_unavailable');
+  const cid=args.p_clan?.id;
+  while (flushing) await new Promise(r=>setTimeout(r,10));
+  if (cid && dirty.clans.has(cid)) {
+    await flush();
+    if(dirty.clans.has(cid)) throw httpError(503,'boss_storage_unavailable');
+  }
+  bossCommitBusy=true;
+  try {
+    const receipt=await sb.rpc('mb_boss_commit',args);
+    if(cid) clans.set(cid,args.p_clan);
+    const meta=saveMeta.get(args.p_player);
+    if(meta) Object.assign(meta,{rev:receipt.rev,score:receipt.score,updatedAt:Date.now()});
+    return receipt;
+  } catch(e) {
+    // An RPC timeout does not establish whether the transaction committed. Reload the clan before any further write.
+    if(cid) {
+      try {const actual=await backend.selectOne('clans',cid,'data');if(!actual?.data)throw Error('missing clan');clans.set(cid,normalizeClan(actual.data));dirty.clans.delete(cid);}
+      catch(reload) {ready=false;loadError='boss commit uncertain; restart required';console.error('[boss recovery]',reload.message);}
+    }
+    if(/stale save revision|boss active|duplicate boss receipt/.test(e.message))throw httpError(409,'stale');
+    throw httpError(503,'boss_storage_unavailable');
+  } finally {bossCommitBusy=false;if(dirty.clans.size||dirty.players.size||dirty.deletedClans.size)schedule();}
+}
 /* ---------- Сводка для панели аналитики (GET /admin/stats, только по ключу) ---------- */
 const GUEST_ID_RE = /^(plr_|tx_|m_\d+_)/i;
 const bucketize = (values, edges, labels) => {
@@ -678,5 +711,5 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
+  getSave, putSave, commitBoss, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
