@@ -108,21 +108,13 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
 
   console.log('\n[5] Босс, пожертвования, сундуки');
   await call('POST', '/clans/clan_t1_abcd/recruit', { playerId: B.id, recruit: 'free' }, B.key);
-  const bt = await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx1', player: { id: A.id, name: A.name, power: 500 }, dealt: 400000 }, A.key);
-  ok(bt.s === 200 && bt.j.reward.dealt === 400000 && bt.j.clan.bossHp === 4600000, 'бой: урон списан с босса', bt.j.clan && bt.j.clan.bossHp);
-  const bt2 = await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx1', player: { id: A.id, name: A.name }, dealt: 400000 }, A.key);
-  ok(bt2.j.duplicate === true && bt2.j.reward.dealt === 0, 'повтор того же txId не удваивает награду');
+  const forged=await call('POST','/clans/clan_t1_abcd/battle',{playerId:A.id,dealt:2617262,telemetry:{rounds:5704}},A.key);
+  ok(forged.s===409&&forged.j.error==='update_required','старый протокол урона отключён');
   ok((await call('POST', '/clans/clan_t1_abcd/chest', { player: { id: A.id }, chestIdx: 0 }, A.key)).s === 400, 'сундук без очков активности недоступен');
   await call('POST', '/clans/clan_t1_abcd/donate', { txId: 'd1', player: { id: A.id, name: A.name }, count: 20 }, A.key);
   const ch = await call('POST', '/clans/clan_t1_abcd/chest', { player: { id: A.id }, chestIdx: 0 }, A.key);
   ok(ch.s === 200 && ch.j.clan.actClaimed[0] === true, 'сундук выдан, actClaimed — массив для игрока', ch.j.clan && ch.j.clan.actClaimed);
   ok((await call('POST', '/clans/clan_t1_abcd/chest', { player: { id: A.id }, chestIdx: 0 }, A.key)).s === 409, 'повторный клейм → 409 (клиент не выдаст награду второй раз)');
-  const kill = await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx2', player: { id: B.id, name: B.name }, dealt: 2000000 }, B.key);
-  const kill2 = await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx3', player: { id: B.id, name: B.name }, dealt: 2000000 }, B.key);
-  const kill3 = await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx4', player: { id: B.id, name: B.name }, dealt: 2000000 }, B.key);
-  ok(kill3.j.reward && kill3.j.reward.win === true && kill3.j.clan.bossDefeatedThisWeek === true, 'босс побеждён — награда за убийство', kill3.j.reward);
-  ok((await call('POST', '/clans/clan_t1_abcd/battle', { txId: 'tx5', player: { id: A.id }, dealt: 1000 }, A.key)).s === 409, 'после победы бой на этой неделе недоступен');
-
   console.log('\n[6] Облачные сохранения');
   const sv = { v: 1, gems: 50, progress: { 1: 4 } };
   ok((await call('PUT', '/saves/' + A.id, { data: sv, score: 40 }, A.key)).j.rev === 1, 'сохранение записано (rev 1)');
@@ -162,7 +154,7 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok((await call('POST', '/players/upsert', { id: A.id, name: 'Взлом', power: 1 }, 'wrong-key-0123456789ab')).s === 403, 'привязка ключа пережила рестарт');
   ok((await call('GET', '/saves/' + A.id, null, A.key)).j.rev === 2, 'облачное сохранение читается после рестарта');
   const bossAfter = await call('GET', '/clans/clan_t1_abcd?playerId=' + A.id, null, A.key);
-  ok(bossAfter.j.clan.bossDefeatedThisWeek === true, 'состояние босса пережило рестарт');
+  ok(bossAfter.j.clan.bossDefeatedThisWeek === false && bossAfter.j.clan.bossHp===5000000, 'состояние босса пережило рестарт');
 
   console.log('\n[9] WebSocket-рассылка');
   const events = [];
@@ -194,7 +186,7 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok(ad.players.some(p => p.id === 'legacy_1' && p.createdAt === null) && ad.players.some(p => p.id === A.id && p.createdAt > 0), 'дата первого визита: у новых есть, у старых записей null');
   ok(ad.registrations.length === 30 && ad.registrations.reduce((s, r) => s + r.count, 0) >= 3, 'регистрации по дням за 30 дней');
   const cl = ad.clans.find(c => c.id === 'clan_t1_abcd');
-  ok(cl && cl.members === 2 && cl.leader && cl.memberList.length === 2 && cl.bossDefeated === true, 'клан: состав, лидер, босс', cl && { m: cl.members, l: cl.leader });
+  ok(cl && cl.members === 2 && cl.leader && cl.memberList.length === 2 && cl.bossDefeated === false, 'клан: состав, лидер, босс', cl && { m: cl.members, l: cl.leader });
   ok(ad.players.find(p => p.id === A.id).hasSave === true && ad.players.find(p => p.id === A.id).saveScore > 0, 'у игрока видно облачное сохранение и его счёт');
   ok(ad.players.find(p => p.id === A.id).clanName === 'Стражи Зари', 'у игрока указан его клан');
   ok(Array.isArray(ad.problems) && ad.server.db.backend === 'supabase', 'блок проблем данных и диагностика сервера');
