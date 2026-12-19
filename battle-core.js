@@ -695,18 +695,24 @@
     return { id: id, side: 'hero', slot: slot, key: key, name: d.name, lvl: save.heroes[key].lvl, maxHp: s.hp, hp: s.hp, atk: s.atk, def: s.def, spd: s.spd, crit: s.crit, dodge: s.dodge,
       skills: d.skills, cds: [0, 0, 0], st: {}, shield: 0, shieldDur: 0, freezeImmune: 0, alive: true, specPow: s.specPow, supPow: s.supPow, regen: s.regen, perks: { critMult: s.critDmg / 100, first: s.first }, extra: s.extra, stun: s.stun, block: s.block, pierce: s.pierce, bossDmg: s.boss, ctrl: s.ctrl, nextCrit: false, turns: 0, def0: d };
   }
+  // Клановый Лич — отдельные параметры. Его 5 млн HP — общий недельный запас, а не база для щита.
+  MB.CLAN_LICH = Object.freeze({attack:250, pierce:40, minDamagePct:0.25, shield:450, shieldEvery:6, vortexEvery:3, vortexMult:0.8, poisonImmune:2});
+  MB.clanLichDescription = lang => lang === 'en'
+    ? 'Decaying orb strikes one hero; Soul Vortex strikes the whole squad every 3rd turn. Attacks have a 30% chance to curse; Lich pierces 40% of armor. Every 6th turn: 450-point shield until his next turn and poison immunity for 2 turns, without skipping the attack. Rage grows every 20 rounds; maximum 100 rounds.'
+    : 'Шар тлена бьёт одного героя, Вихрь душ — весь отряд каждый 3-й ход. Атаки проклинают с шансом 30%; пробивает 40% защиты. Каждый 6-й ход: щит на 450 HP до следующего хода и иммунитет к яду на 2 хода, не пропуская атаку. Ярость растёт каждые 20 раундов; максимум 100 раундов.';
   function mkEnemyUnit(e, slot, id) {
     const d = MB.ENEMIES[e.type] || MB.BOSSES[e.type], m = MB.enemyMult(e.lvl), hpM = (e.elite ? 1.5 : 1) * (d.boss ? MB.TUNE.bossHp : MB.TUNE.mobHp);
     const scale = e.statScale ?? 1;
     const hp = e.hpMax ? Math.round(e.hpMax) : Math.max(1, Math.round(d.hp * m * hpM * scale));   // hpMax/hpCur — клановый босс с постоянным здоровьем
     const hp0 = e.hpCur != null ? Math.max(1, Math.min(hp, Math.round(e.hpCur))) : hp;
-    return { id: id, side: 'enemy', slot: slot, key: e.type, name: d.name, lvl: e.lvl, displayLvl: e.displayLvl || null, maxHp: hp, hp: hp0, atk: Math.round(d.atk * m * (d.boss ? 1 : MB.TUNE.mobAtk) * scale), def: Math.round(d.def * m * scale), spd: d.spd, crit: d.crit || 5, dodge: d.dodge || 0,
-      cds: [0, 0, 0], st: {}, shield: 0, shieldDur: 0, freezeImmune: 0, alive: true, specPow: 1, supPow: 1, regen: 0, perks: { critMult: 2 }, extra: 0, stun: 0, block: 0, pierce: 0, bossDmg: 0, ctrl: 0, nextCrit: false, turns: 0, def0: d, boss: !!d.boss, elite: !!e.elite, anti: !!e.anti, rageCap: !!e.rage, rageUsed: false };
+    const clanLich = e.clanBoss === true && e.type === 'andoor';
+    return { id: id, side: 'enemy', slot: slot, key: e.type, name: d.name, lvl: e.lvl, displayLvl: e.displayLvl || null, maxHp: hp, hp: hp0, atk: clanLich ? MB.CLAN_LICH.attack : Math.round(d.atk * m * (d.boss ? 1 : MB.TUNE.mobAtk) * scale), def: Math.round(d.def * m * scale), spd: d.spd, crit: d.crit || 5, dodge: d.dodge || 0,
+      cds: [0, 0, 0], st: {}, shield: 0, shieldDur: 0, freezeImmune: 0, alive: true, specPow: 1, supPow: 1, regen: 0, perks: { critMult: 2 }, extra: 0, stun: 0, block: 0, pierce: clanLich ? MB.CLAN_LICH.pierce : 0, bossDmg: 0, ctrl: 0, nextCrit: false, turns: 0, def0: d, boss: !!d.boss, elite: !!e.elite, anti: !!e.anti, rageCap: !!e.rage, rageUsed: false };
   }
   MB.CLAN_ROUND_LIMIT = 100;
   MB.clanRageMultiplier = round => [1, 1.25, 1.5, 2, 3][Math.min(4, Math.max(0, Math.floor((round - 1) / 20)))];
   MB.createBattle = function (save, team, enemies, rng) {
-    const b = { units: [], round: 0, clanBoss: enemies.some(e => e.clanBoss === true), queue: [], rng: rng || Math.random, result: null };
+    const b = { units: [], round: 0, clanBoss: enemies.some(e => e.clanBoss === true), clanProtocol: MB.CLAN_PROTOCOL, queue: [], rng: rng || Math.random, result: null };
     team.forEach((k, i) => b.units.push(mkHeroUnit(save, k, i, 'h' + i)));
     // босс встаёт в середину, чтобы не закрывать слуг
     const order = enemies.length === 3 && enemies[0].boss ? [1, 0, 2] : [0, 1, 2];
@@ -714,7 +720,7 @@
     return b;
   };
   // Versioned deterministic clan fight; server stores initial units and seed.
-  MB.CLAN_PROTOCOL = 2;
+  MB.CLAN_PROTOCOL = 3;
   MB.clanSeedRng = function (seed) {
     let a = seed >>> 0;
     return function () { a = (a + 0x6D2B79F5) >>> 0; let x = Math.imul(a ^ (a >>> 15), a | 1); x ^= x + Math.imul(x ^ (x >>> 7), x | 61); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
@@ -725,7 +731,8 @@
       u.def0 = u.side === 'hero' ? MB.HEROES[u.key] : (MB.BOSSES[u.key] || MB.ENEMIES[u.key]);
       if (u.side === 'hero') u.skills = u.def0.skills;
     });
-    return {units, round: 0, clanBoss: true, queue: [], rng: MB.clanSeedRng(session.seed), result: null};
+    // Сессии, начатые на версии 1.5.3, должны воспроизводиться по старым правилам.
+    return {units, round: 0, clanBoss: true, clanProtocol: session.protocol, queue: [], rng: MB.clanSeedRng(session.seed), result: null};
   };
   MB.clanReplay = function (session, actions, fled) {
     if (!Array.isArray(actions) || actions.length > 300 || typeof fled !== 'boolean') throw Error('bad_actions');
@@ -796,10 +803,15 @@
     const dch = (t.st.freeze || t.st.stun) ? 0 : t.dodge + (t.st.stance ? 50 : 0);
     if (b.rng() * 100 < dch) { r.dodge = true; r.snap = snap(t); return r; }
     const crit = o.alwaysCrit || a.nextCrit || b.rng() * 100 < a.crit; if (a.nextCrit) a.nextCrit = false;
-    let dmg = a.atk * mult * (o.special ? a.specPow : 1) - t.def * (1 - a.pierce / 100) / 2;
-    dmg = Math.max(1, dmg) * (0.9 + b.rng() * 0.2);
+    const lich = b.clanBoss && a.side === 'enemy' && a.key === 'andoor';
+    const newLich = lich && b.clanProtocol === 3;
+    const raw = a.atk * mult * (o.special ? a.specPow : 1) * (newLich ? MB.clanRageMultiplier(b.round) : 1);
+    // Ярость усиливает удар ДО вычитания брони, а не умножает уже сведённый к единице урон.
+    // Высокая броня по-прежнему даёт пользу. Минимум — 25% базового удара ДО уклонения/блока.
+    let dmg = raw - t.def * (1 - a.pierce / 100) / 2;
+    dmg = Math.max(newLich ? raw * MB.CLAN_LICH.minDamagePct : 1, dmg) * (0.9 + b.rng() * 0.2);
     if (crit) dmg *= a.perks.critMult || 2;
-    if (b.clanBoss && a.side === 'enemy' && a.key === 'andoor') dmg *= MB.clanRageMultiplier(b.round);
+    if (lich && !newLich) dmg *= MB.clanRageMultiplier(b.round);
     if (a.st.warcry) dmg *= 1.2;
     if (t.st.curse) dmg *= 1.25;
     if (t.def0.mech === 'stoneskin' && !t.st.freeze && !t.st.curse) dmg *= 0.7;
@@ -897,6 +909,23 @@
     const ev = { t: 'cast', id: u.id, skill: { name: 'Атака', pose: 'attack', proj: d.proj2 && d.attackArt && u.turns % d.attackArt.length === 1 ? d.proj2 : d.proj, melee: d.melee }, targets: [], results: res };
     const pick = () => heroes[Math.floor(b.rng() * heroes.length)];
     const sk = d.skill;
+    if (b.clanBoss && b.clanProtocol === 3 && u.key === 'andoor') {
+      const cfg = MB.CLAN_LICH, vortex = u.turns % cfg.vortexEvery === 0;
+      const targets = vortex ? heroes.slice() : [pick()];
+      ev.skill = { name: vortex ? 'Вихрь душ' : 'Шар тлена', pose: 'attack', proj: vortex ? d.proj2 : d.proj, big: vortex, special: true };
+      ev.targets = targets.map(t => t.id);
+      for (const t of targets) {
+        const status = b.rng() < d.onHit.curse ? {type:'curse',dur:2} : null;
+        res.push(strike(b,u,t,vortex ? cfg.vortexMult : 1,{status}));
+      }
+      // Щит больше не заменяет атаку, не складывается и не зависит от общего недельного HP.
+      if (u.turns % cfg.shieldEvery === 0) {
+        u.shield = cfg.shield; u.shieldDur = 1;
+        delete u.st.poison; u.st.poisonImmune = {dur:cfg.poisonImmune,fresh:true};
+        res.push({id:u.id,kind:'shield',amt:u.shield,snap:snap(u)});
+      }
+      endTurn(b,u); ev.self = snap(u); checkEnd(b); return ev;
+    }
     if (u.st.rage && !u.rageUsed && heroes.length && b.rng() < MB.EVENT.rageChance) {      // событие: Ярость — 3 удара подряд за ход
       u.rageUsed = true; delete u.st.rage;
       ev.skill = { name: 'Ярость!', pose: 'attack', proj: d.proj, melee: d.melee, big: true, rage: true };
