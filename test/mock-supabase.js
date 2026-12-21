@@ -15,6 +15,19 @@ function start(port, expectedKey) {
       const go = () => {
         if ((req.headers.apikey || '') !== expectedKey || req.headers.authorization !== 'Bearer ' + expectedKey) { ctl.authFailures++; return reply(401, { message: 'Invalid API key' }); }
         if (ctl.failNext > 0) { ctl.failNext--; return reply(500, { message: 'simulated failure' }); }
+        if (u.pathname==='/rest/v1/rpc/mb_economy_donate' && req.method==='POST') {
+          const a=JSON.parse(Buffer.concat(chunks).toString()),sv=tables.saves?.[a.p_player];
+          if(!sv||sv.rev!==a.p_rev)return reply(409,{message:'stale save revision'});
+          const receipts=tables.economy_receipts ||= {};
+          if(receipts[a.p_id])return reply(409,{message:'duplicate economy receipt'});
+          const cl=tables.clans?.[a.p_clan.id],n=a.p_result.count;
+          if(!cl?.data.members.some(m=>m.id===a.p_player)||sv.data.ore<20*n||a.p_data.ore!==sv.data.ore-20*n)return reply(400,{message:'invalid donation'});
+          Object.assign(cl,{data:a.p_clan,updated_at:new Date().toISOString()});
+          receipts[a.p_id]={id:a.p_id,data:a.p_result};
+          Object.assign(sv,{data:a.p_data,rev:sv.rev+1,score:Math.max(sv.score,a.p_score),updated_at:new Date().toISOString()});
+          if(ctl.dropEconomyResponse){ctl.dropEconomyResponse=false;res.destroy();return;}
+          return reply(200,{rev:sv.rev,score:sv.score});
+        }
         if (u.pathname==='/rest/v1/rpc/mb_boss_commit' && req.method==='POST') {
           const a=JSON.parse(Buffer.concat(chunks).toString()), sv=tables.saves?.[a.p_player];
           if(!sv||sv.rev!==a.p_rev)return reply(409,{message:'stale save revision'});
@@ -63,3 +76,4 @@ function start(port, expectedKey) {
   return new Promise(r => srv.listen(port, () => r({ srv, tables, ctl })));
 }
 module.exports = { start };
+

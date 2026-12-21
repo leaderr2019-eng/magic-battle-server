@@ -16,6 +16,7 @@ const path = require('path');
 const crypto = require('crypto');
 const sb = require('./supabase');
 const antiCheat = require('./anti-cheat');
+const economy = require('./economy');
 
 /* ---------- Константы (совпадают с клиентом: core.js) ---------- */
 const SHARED_CLAN = 'global_astoria_clan';
@@ -562,6 +563,8 @@ async function putSaveLocked(playerId, key, body) {
   const rev = meta ? meta.rev + 1 : 1;
   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
+  const delta=economy.delta(previousData,data);
+  if(delta) console.log('[economy-observe]',JSON.stringify({playerId,rev,source:'cloud_unverified',delta}));
   if (players.has(playerId)) {
     const cid=memberOf.get(playerId), derived=antiCheat.profile(data,cid&&clans.get(cid));
     const p=players.get(playerId); upsertPlayer({...p,...derived,id:playerId,name:data.name||p.name,avatar:data.avatar||p.avatar});
@@ -570,7 +573,7 @@ async function putSaveLocked(playerId, key, body) {
 }
 
 
-async function commitBoss(args) {
+async function commitBoss(args, rpcName='mb_boss_commit') {
   assertNotBanned(args.p_player);
   if (!sb.enabled) throw httpError(503,'boss_storage_unavailable');
   const cid=args.p_clan?.id;
@@ -581,7 +584,7 @@ async function commitBoss(args) {
   }
   bossCommitBusy=true;
   try {
-    const receipt=await sb.rpc('mb_boss_commit',args);
+    const receipt=await sb.rpc(rpcName,args);
     if(cid) clans.set(cid,args.p_clan);
     const meta=saveMeta.get(args.p_player);
     if(meta) Object.assign(meta,{rev:receipt.rev,score:receipt.score,updatedAt:Date.now()});
@@ -592,7 +595,7 @@ async function commitBoss(args) {
       try {const actual=await backend.selectOne('clans',cid,'data');if(!actual?.data)throw Error('missing clan');clans.set(cid,normalizeClan(actual.data));dirty.clans.delete(cid);}
       catch(reload) {ready=false;loadError='boss commit uncertain; restart required';console.error('[boss recovery]',reload.message);}
     }
-    if(/stale save revision|boss active|duplicate boss receipt/.test(e.message))throw httpError(409,'stale');
+    if(/stale save revision|boss active|duplicate boss receipt|duplicate economy receipt/.test(e.message))throw httpError(409,'stale');
     throw httpError(503,'boss_storage_unavailable');
   } finally {bossCommitBusy=false;if(dirty.clans.size||dirty.players.size||dirty.deletedClans.size)schedule();}
 }
