@@ -7,6 +7,7 @@ const {randomInt}=require('node:crypto');
 const {delta}=require('./economy');
 const battle=require('./economy-battle');
 const event=require('./economy-event');
+const ads=require('./economy-ads');
 const fail=(code,status=400)=>{const e=Error(code);e.code=code;e.status=status;throw e;};
 const check=(v,code)=>{if(!v)fail(code);};
 const int=(n,min,max)=>Number.isSafeInteger(n)&&n>=min&&n<=max;
@@ -46,11 +47,17 @@ function product(id){
   return catalog.find(([k])=>k===id)?.[1];
 }
 function reward(s,r,rng,chapter){for(const k of ['sparks','ore','gems','ccoin'])if(r[k])credit(s,k,r[k]);if(r.pot)potion(s,r.pot,1);return r.chest?[chest(s,r.chest,chapter,rng)]:[];}
-function action(before,a,{now=Date.now(),clan=null,giftEnabled=false,rng=()=>randomInt(0,0x100000000)/0x100000000}={}){
+function action(before,a,{now=Date.now(),clan=null,giftEnabled=false,adsEnabled=false,playerId=null,createClan=null,rng=()=>randomInt(0,0x100000000)/0x100000000}={}){
   check(a&&typeof a==='object'&&!Array.isArray(a),'bad_action');
-  const s=clone(before), out={items:[]};
+  const s=clone(before), out={items:[]};let nextClan=null;
   if(s._econBattle&&!['battle_finish','energy_refresh'].includes(a.kind))fail('battle_active',409);
   switch(a.kind){
+    case 'ad_begin': {check(adsEnabled,'ads_unavailable');out.ticket=ads.begin(s,a,now);break;}
+    case 'ad_claim': {check(adsEnabled,'ads_unavailable');out.ad=ads.claim(s,a,now);break;}
+    case 'ad_cancel': {check(adsEnabled,'ads_unavailable');ads.cancel(s,a,now);break;}
+    case 'clan_create': {check(createClan&&!clan&&s.bosses?.[4],'clan_create_unavailable');debit(s,'gems',MB.CLAN.createCost);nextClan=createClan; s.clan=MB.mkClan(s,nextClan.name,true,1,nextClan.emblem,nextClan.desc,nextClan.icon,nextClan.recruit);s.clan.id=nextClan.id;s.clan.synced=true;break;}
+    case 'clan_chest': {check(clan&&clan.members.some(m=>m.id===playerId),'not_member');check(int(a.index,0,MB.CLAN_CHESTS.length-1),'bad_chest');const r=MB.CLAN_CHESTS[a.index],k=playerId+'_'+a.index;check((clan.actPts||0)>=r.pts,'not_enough_points');check(!clan.actClaimed?.[k]&&!(s.clan?.id===clan.id&&s.clan.bossWeek===clan.bossWeek&&s.clan.actClaimed?.[a.index]),'already_claimed');nextClan=clone(clan);nextClan.actClaimed={...(nextClan.actClaimed||{}),[k]:now};out.items=reward(s,{...r,ccoin:r.cc},rng,MB.topChapter(s));break;}
+    case 'clan_mvp': {const m=clan?.mvpPending;check(clan&&clan.members.some(x=>x.id===playerId)&&m?.playerId===playerId&&m.week===a.week,'not_eligible');check(!s.clanMvpClaimed?.[m.week],'already_claimed');out.items=[chest(s,'gold',MB.topChapter(s),rng)];s.clanMvpClaimed={...(s.clanMvpClaimed||{}),[m.week]:true};s.clanMvpPending=null;break;}
     case 'battle_start': {out.session=a.mode==='event'?event.begin(s,a,now,clan):battle.begin(s,a,now,clan);break;}
     case 'battle_finish': {Object.assign(out,s._econBattle?.ctx.mode==='event'?event.finish(s,a,now,rng):battle.finish(s,a,now,rng));break;}
     case 'daily_quest': {check(int(a.index,0,MB.DAILY_QUESTS.length-1),'bad_quest');const q=MB.DAILY_QUESTS[a.index],d=MB.dailyQuestState(s,new Date(now));check(!d.claimed[a.index]&&d.wins>=q.wins,'quest_unavailable');d.claimed[a.index]=true;out.items=reward(s,q,rng,1);break;}
@@ -82,6 +89,6 @@ function action(before,a,{now=Date.now(),clan=null,giftEnabled=false,rng=()=>ran
     case 'event_attempt': {check(MB.eventBuyAttempt(s,now),'event_attempt_unavailable');break;}
     default:fail('unknown_action');
   }
-  bump(s);out.delta=delta(before,s)||{};return {data:s,reward:out};
+  bump(s);out.delta=delta(before,s)||{};return {data:s,reward:out,clan:nextClan};
 }
 module.exports={pilot,guardPilot,action,product};

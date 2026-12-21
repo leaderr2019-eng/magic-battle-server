@@ -90,3 +90,61 @@ This is RC1 and must not be presented as complete anti-cheat protection.
   all supported clients have upgraded.
 
 RC2 remains a draft. No production deployment, migration, or player changes.
+
+## RC3 — payment and reward pilot (still not production)
+- Existing YooKassa and Yandex Games verification/credit RPCs remain unchanged.
+- Pikabu: prepare a new signed developerPayload bound to player and product;
+  verify purchase.getSignedData() (HS256) before any credit. Use signed
+  purchaseId as a global provider receipt ID. New purchases only; a legacy
+  receipt without our payload goes to reconciliation, never auto-consumption.
+  Client must only consume a consumable after a successful durable credit.
+  The actual product IDs hero_yarra and hero_pig are mapped to internal heroes.
+- VK Play and VK Games: signed notifications persist before acknowledging.
+  Failed writes are retryable, and startup waits for order loading. For the
+  configured staging accounts, mark new orders server_v3 and reconcile only
+  those. Lock order and save in one transaction, insert a durable receipt and
+  credit the canonical catalog. Old pending or delivered orders are NEVER
+  automatically reclassified or credited twice. Legacy pending/ack APIs remain
+  for old orders. Refunds before delivery are not credited; already delivered
+  refunds are recorded for manual reconciliation (no automatic deletion of
+  heroes, items or progress).
+- New payment revisions and purchased hero IDs are protected on subsequent
+  cloud writes. An old save receives stale rather than erasing a credit.
+- Ads: explicit synthetic test allowlist; one active ticket, server-selected
+  reward, cooldown, expiry, server daily limits and idempotent transactions.
+  Client must wait for SDK success callback. This is bounded **client-attested**
+  proof, not signed proof of viewing. Official Pikabu/Yandex Games APIs expose
+  client callbacks; Yandex Mobile Ads explicitly lacks server-side reward.
+  Do not advertise this as fully cheat-proof. Keep existing ad caps and flow
+  until clients migrate. VK Play remains a daily gift instead of ads.
+- Clan creation, activity chests and MVP chest are now transactional pilot
+  actions. Clan creation debits 100 gems only if the clan row is inserted.
+  Activity claim locks clan/save and checks thresholds and prior claims.
+  MVP checks the server winner and preserves old weekly claim markers.
+  Existing legacy donation/boss rewards are retained.
+
+### Payment migration gates
+1. Apply payments-v3.sql after RC1/RC2 SQL on an isolated database. Inspect
+   existing PostgreSQL triggers, permissions, and replay/concurrency tests.
+2. Keep PAYMENT_V3_STAGING unset on production. In staging only, configure
+   PAYMENT_V3_IDS with specific platform test accounts. Do NOT activate while
+   an old client can initiate/claim a purchase for the same account.
+3. Before a production cutover, drain and reconcile historic pending VK and
+   Pikabu orders using platform receipts + saved paidOrders/history. Ambiguous
+   legacy receipts need manual review; never consume or auto-regrant them.
+   For VK Games wait for old in-flight payment dialogs to settle before marking
+   new notifications server_v3. Plan a durable per-account cutover state before
+   enabling any real account.
+4. New client must apply the latest server save and revision, never grant goods
+   locally. Particularly add _payCreditRev comparison to startup/restore,
+   journal pending claim, and retry after timeout. Keep older builds unchanged
+   until approved upgrade path. Do not mix local and server grants.
+5. Verify in platform test modes: Pikabu signed receipt shape and consumable
+   recovery, VK Play payment notification amount/currency semantics, VK Games
+   charge/refund, YooKassa successful purchase/receipt history, Yandex signed
+   purchases. Complete real end-to-end testing before switching production.
+6. Retain all receipts and save rows on rollback; reconcile new server_v3 orders
+   with the updated protocol, never mark them as legacy.
+
+RC3 tests run against a REST mock, not real provider transactions or PostgreSQL.
+No live settings, payment credentials, platform catalogs or player data changed.
