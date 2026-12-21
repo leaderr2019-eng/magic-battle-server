@@ -3,6 +3,7 @@
 const { spawn } = require('child_process');
 const path = require('path');
 const mock = require('./mock-supabase');
+const MB=require('../battle-core'), AC=require('../anti-cheat');
 
 const KEY = 'test-service-role-key', MOCK_PORT = 34567, PORT = 34568, BASE = 'http://127.0.0.1:' + PORT;
 let pass = 0, fail = 0;
@@ -51,8 +52,8 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok(rt.s === 200 && rt.j.list.length === 5, 'GET /rating: 3 новых + 2 из прежней базы', rt.j.list.map(p => p.name));
   ok(rt.j.list.some(p => p.id === 'legacy_1' && p.name === 'Старожил' && p.power === 777), 'игрок из прежней базы Supabase виден в рейтинге');
   ok(!rt.j.list.some(p => /[<>]/.test(p.name)), 'HTML в именах из прежней базы вырезан при загрузке', rt.j.list.map(p => p.name));
-  ok(rt.j.list[0].id === B.id && rt.j.list[0].rank === 1, 'порядок по силе, rank проставлен');
-  ok(rt.j.list[0].avatar === 'knight' && rt.j.list[0].heroLevels && rt.j.list[0].heroLevels.viking === 5, 'аватар и уровни героев в рейтинге');
+  ok(rt.j.list[0].id === 'legacy_1' && rt.j.list[0].rank === 1, 'старый рейтинг сохранён, клиентская сила отклонена');
+  ok(rt.j.list.find(p=>p.id===A.id).avatar==='knight' && rt.j.list.find(p=>p.id===A.id).power===0, 'новый профиль не принимает заявленную силу до сохранения');
   const xss = await call('POST', '/players/upsert', { id: 'plr_xss_3', name: '<svg onload=alert(1)>', power: 1, level: 1 }, 'keyX-0123456789abcdef');
   ok(!/[<>]/.test(xss.j.player.name), 'HTML в имени вырезается', xss.j.player.name);
   const spoof = await call('POST', '/players/upsert', { id: A.id, name: 'Взлом', power: 99999999, level: 1 }, 'wrong-key-0123456789ab');
@@ -116,15 +117,19 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok(ch.s === 200 && ch.j.clan.actClaimed[0] === true, 'сундук выдан, actClaimed — массив для игрока', ch.j.clan && ch.j.clan.actClaimed);
   ok((await call('POST', '/clans/clan_t1_abcd/chest', { player: { id: A.id }, chestIdx: 0 }, A.key)).s === 409, 'повторный клейм → 409 (клиент не выдаст награду второй раз)');
   console.log('\n[6] Облачные сохранения');
-  const sv = { v: 1, gems: 50, progress: { 1: 4 } };
+  const sv=MB.newSave();sv.progress={1:4};sv.name=A.name;sv.avatar='knight';sv.heroes.viking.lvl=5;sv.heroes.knight.lvl=5;
   ok((await call('PUT', '/saves/' + A.id, { data: sv, score: 40 }, A.key)).j.rev === 1, 'сохранение записано (rev 1)');
   ok((await call('GET', '/saves/' + A.id)).s === 403, 'чтение без ключа запрещено');
   ok((await call('GET', '/saves/' + A.id, null, 'wrong-key-0123456789ab')).s === 403, 'чтение с чужим ключом запрещено');
   const g = await call('GET', '/saves/' + A.id, null, A.key);
-  ok(g.s === 200 && g.j.data.progress[1] === 4 && g.j.score === 40, 'владелец получает своё сохранение');
-  const stale = await call('PUT', '/saves/' + A.id, { data: { v: 1, fresh: true }, score: 12 }, A.key);
-  ok(stale.s === 409 && stale.j.score === 40, 'менее продвинутое сохранение не затирает более продвинутое (новое устройство)');
-  ok((await call('PUT', '/saves/' + A.id, { data: sv, score: 55 }, A.key)).j.rev === 2, 'более продвинутое принимается (rev 2)');
+  ok(g.s === 200 && g.j.data.progress[1] === 4 && g.j.score === 24, 'владелец получает своё сохранение');
+  const stale = await call('PUT', '/saves/' + A.id, { data: MB.newSave(), score: 9999 }, A.key);
+  ok(stale.s === 409 && stale.j.score === 24, 'менее продвинутое сохранение не затирает более продвинутое (новое устройство)');
+  sv.progress[1]=5;
+  const r2=await call('PUT','/saves/'+A.id,{data:sv,score:99999999},A.key);
+  ok(r2.j.rev===2&&r2.j.score===25,'более продвинутое принимается, поддельный score игнорируется');
+  const pp=await call('POST','/players/upsert',{id:A.id,name:A.name,power:99999999,level:99999999,heroLevels:{viking:999}},A.key);
+  ok(pp.j.player.level===10&&pp.j.player.heroLevels.viking===5&&pp.j.player.power<99999999,'уровни и сила рассчитываются из сохранения');
   ok((await call('PUT', '/saves/' + A.id, { data: sv, score: 55 }, 'wrong-key-0123456789ab')).s === 403, 'чужой ключ не может писать сохранение');
   ok((await call('GET', '/saves/nobody_here', null, A.key)).s === 404, 'нет сохранения → 404');
 
@@ -141,13 +146,13 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   await sleep(1800);
   await stopServer();
   const t = m.tables;
-  ok(Object.keys(t.profiles || {}).length >= 5 && t.profiles[C.id].data.power === 4242, 'профили в Supabase (в т.ч. записанный в момент сбоя)');
+  ok(Object.keys(t.profiles || {}).length >= 5 && t.profiles[C.id].data.name === 'Вера' && t.profiles[C.id].data.power === 0, 'профили в Supabase (в т.ч. записанный в момент сбоя)');
   ok(t.clans && t.clans.clan_t1_abcd && t.clans.clan_t1_abcd.data.members.length === 2, 'клан и его участники в Supabase');
   ok(t.saves && t.saves[A.id] && t.saves[A.id].rev === 2 && !JSON.stringify(t.saves[A.id]).includes(A.key), 'сохранение в Supabase, ключ хранится только как хеш');
   startServer();
   ok(await waitReady(), 'сервер поднялся после рестарта');
   const rt2 = await call('GET', '/rating?by=power&limit=100');
-  ok(rt2.j.list.length === 6 && rt2.j.list.some(p => p.id === C.id && p.power === 4242), 'рейтинг восстановлен целиком', rt2.j.list.length);
+  ok(rt2.j.list.length === 6 && rt2.j.list.some(p => p.id === C.id && p.power === 0), 'рейтинг восстановлен целиком', rt2.j.list.length);
   const top2 = await call('GET', '/clans/top');
   ok(top2.j.list.some(c => c.id === 'clan_t1_abcd' && c.members === 2), 'клан и участники восстановлены');
   ok((await call('GET', '/clans/mymembership?id=' + A.id)).j.clanId === 'clan_t1_abcd', 'членство восстановлено');
@@ -210,7 +215,7 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   ok(gs.s === 200 && gs.j.data && gs.j.score > 0, 'новое окно получает своё СТАРОЕ сохранение (прогресс не потерян) и закрепляет ключ', gs.s);
   ok((await call('POST', '/players/upsert', { id: A.id, name: A.name, power: 500, level: 10 }, K2)).s === 200, 'рейтинг и действия снова работают с новым ключом');
   ok((await call('POST', '/players/upsert', { id: A.id, name: 'x', power: 1, level: 1 }, A.key)).s === 403, 'прежний ключ после сброса больше не действует');
-  ok((await call('PUT', '/saves/' + A.id, { data: { v: 1, again: true }, score: 999 }, K2)).s === 200, 'облачное сохранение снова пишется');
+  ok((await call('PUT', '/saves/' + A.id, { data: gs.j.data, score: 999 }, K2)).s === 200, 'облачное сохранение снова пишется');
   A.key = K2;
   const adm9 = await (await fetch(BASE + '/admin/stats', { headers: { 'x-api-key': 'adm-key-123' } })).json();
   ok(adm9.players.find(p => p.id === A.id).keyBound === true, 'в сводке видно, привязан ли ключ');
@@ -241,3 +246,4 @@ const ctl = (o) => fetch('http://127.0.0.1:' + MOCK_PORT + '/__ctl', { method: '
   console.log('\nИтого: ' + pass + ' ✔, ' + fail + ' ✘');
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); if (child) child.kill(); process.exit(2); });
+

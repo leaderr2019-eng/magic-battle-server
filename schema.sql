@@ -59,3 +59,12 @@ create table if not exists public.event_attempts (
 alter table public.event_attempts enable row level security;
 revoke all on public.event_attempts from anon, authenticated;
 grant select, insert, update on public.event_attempts to service_role;
+
+
+-- Server-owned moderation registry. Never expose to browser clients.
+create table if not exists public.player_bans (
+  id text primary key, reason text not null, banned_at timestamptz not null default now()
+);
+alter table public.player_bans enable row level security;
+revoke all on public.player_bans from anon, authenticated, public;
+grant select,insert,update,delete on public.player_bans to service_role;

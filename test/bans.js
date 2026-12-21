@@ -1,0 +1,26 @@
+'use strict';
+const assert=require('node:assert/strict'),os=require('node:os'),fs=require('node:fs');
+process.env.DATA_DIR=fs.mkdtempSync(os.tmpdir()+'/astoria-ban-');
+delete process.env.SUPABASE_URL;delete process.env.SUPABASE_KEY;delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+const store=require('../store'),MB=require('../battle-core');
+(async()=>{
+ await store.start();
+ const id='bad_player',key='test-secret-1234567';
+ store.requireStrongAuth(id,key);store.upsertPlayer({id,name:'Banned',level:5,power:100});
+ await store.putSave(id,key,{data:MB.newSave(),score:12});
+ const c=store.createClan('bad_clan',{name:'Banned clan'});store.addMember(c,{id,name:'Banned',power:100},'leader');
+ await store.backend.upsert('player_bans',[{id,reason:'test'}]);
+ await store.refreshBans();
+ assert.equal(store.authPlayer(id,key).code,'account_banned');
+ assert.equal(store.getPlayer(id),null);
+ assert.ok(!store.getRating('power',100).some(x=>x.id===id));
+ assert.ok(!store.topClans(100).some(x=>x.id==='bad_clan'));
+ await assert.rejects(store.getSave(id,key),e=>e.code==='account_banned');
+ await assert.rejects(store.putSave(id,key,{data:MB.newSave(),score:12}),e=>e.code==='account_banned');
+ await assert.rejects(store.forceBindKey(id,key),e=>e.code==='account_banned');
+ const good='good_player';store.requireStrongAuth(good,key);store.upsertPlayer({id:good,name:'Good',power:10,level:2});
+ await store.putSave(good,key,{data:MB.newSave(),score:12});
+ assert.equal((await store.getSave(good,key)).score,12);
+ await store.shutdown();
+ console.log('PASS ban registry, save denial, rank exclusion, unaffected account');
+})().catch(e=>{console.error(e);process.exitCode=1;});

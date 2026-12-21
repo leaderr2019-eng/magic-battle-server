@@ -9,6 +9,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const store = require('./store');
+const antiCheat = require('./anti-cheat');
 const pay = require('./pay');
 const pkb = require('./pkb');
 const vk = require('./vk');
@@ -145,7 +146,7 @@ function acceptWs(req, socket) {
 /* ---------- Вспомогательное для клановых действий ---------- */
 function getClanOr404(id) {
   const clan = store.getClan(id);
-  if (!clan) throw httpError(404, 'clan_not_found');
+  if (!clan || (!clan.system && clan.members.length && clan.members.every(m=>store.isBanned(m.id)))) throw httpError(404, 'clan_not_found');
   store.tickWeek(clan);
   return clan;
 }
@@ -167,6 +168,8 @@ const playerOf = (body) => {
   if (!p.id && body.playerId) p.id = body.playerId;
   if (!p.id) throw httpError(400, 'player_id_required');
   p.id = String(p.id);
+  // Clan member power is sourced from the validated server profile.
+  p.power = store.getPlayer(p.id)?.power || 0;
   return p;
 };
 function validClanName(raw) {
@@ -179,16 +182,26 @@ function validClanName(raw) {
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.6.1', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.6.2', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
   const b = await c.json(), pl = b.player || {};
   const id = b.id || pl.id;
   if (!id) throw httpError(400, 'id_required');
-  store.requireAuth(String(id), c.key);
+  store.requireStrongAuth(String(id), c.key);
   const pick = k => (b[k] != null ? b[k] : pl[k]);
-  const row = store.upsertPlayer({ id, name: pick('name'), power: pick('power'), level: pick('level'), avatar: pick('avatar'), unlocked: pick('unlocked'), heroLevels: pick('heroLevels'), verified: pick('verified') });
+  const prev=store.players.get(String(id));
+  const saved=await store.getSave(String(id),c.key);
+  let stats;
+  if(saved) {
+    const cid=store.memberOf.get(String(id));
+    try {stats=antiCheat.profile(saved.data,cid&&store.clans.get(cid));}
+    catch(e){console.warn('[anti-cheat] invalid rating source',id,e.code);throw e;}
+  } else {
+    stats={power:prev?.power||0,level:prev?.level||1,unlocked:prev?.unlocked||['viking'],heroLevels:prev?.heroLevels||{}};
+  }
+  const row = store.upsertPlayer({id,name:pick('name'),avatar:pick('avatar'),...stats,verified:prev?.verified===true});
   if (!row) throw httpError(400, 'bad_id');
   return { ok: true, player: store.getPlayer(id) };
 }
@@ -211,6 +224,7 @@ route('POST', /^\/analytics$/, async c => {
   const b = await c.json();
   const playerId = String(b.playerId || '').trim().slice(0, 64);
   if (!playerId) throw httpError(400, 'playerId_required');
+  store.assertNotBanned(playerId);
   let extra = null; try { const j = JSON.stringify(b.extra); if (j && j.length <= 512) extra = b.extra; } catch (e) { /* */ }
   analyticsLog.push({ playerId, name: store.cleanText(b.name, 24, ''), event: String(b.event || 'unknown').slice(0, 32), level: Math.max(0, Math.floor(+b.level || 0)),
     power: Math.max(0, Math.floor(+b.power || 0)), sessionMs: Math.max(0, Math.floor(+b.sessionMs || 0)), extra, ts: Date.now() });
@@ -289,7 +303,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.6.1', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.6.2', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -383,6 +397,7 @@ route('POST', /^\/auth\/vkplay$/, async c => {
     const v = await pay.verifyToken(uid, b.hash, clientIp(c.req));
     if (!v.ok) throw httpError(403, 'auth_not_verified', { reason: v.error });
   }
+  store.assertNotBanned(vkPlayerId(uid));
   return { ok: true, playerId: vkPlayerId(uid), key: pay.deriveKey(uid), verified: AUTH_MODE !== 'trust' };
 });
 
@@ -393,6 +408,7 @@ route('POST', /^\/auth\/vk$/, async c => {
   const b = await c.json();
   const v = vk.verifyLaunchParams(String(b.params || ''));
   if (!v.ok) throw httpError(403, 'auth_not_verified', { reason: v.reason });
+  store.assertNotBanned(vk.playerIdOf(v.uid));
   return { ok: true, playerId: vk.playerIdOf(v.uid), key: vk.deriveKey(v.uid), platform: v.platform };
 });
 // Уведомления о платежах: POST application/x-www-form-urlencoded, ответ — JSON с кодом 200 (ошибки — в теле, см. vk.js).
@@ -410,6 +426,7 @@ route('POST', /^\/auth\/pikabu$/, async c => {
   if (!payload) { console.warn('[pkb-auth] auth_not_verified'); throw httpError(403, 'auth_not_verified'); }
   const id = String(payload.id || '');
   if (!store.validPlayerId(id)) throw httpError(400, 'bad_player_id');
+  store.assertNotBanned(id);
   if (!payload.isAuthorized) return { ok: true, guest: true, playerId: id };
   const key = pkb.deriveKey(id);
   await store.forceBindKey(id, key);
@@ -460,6 +477,7 @@ route('GET', /^\/clans\/top$/, async c => ({ ok: true, list: store.topClans(Math
 route('GET', /^\/clans\/mymembership$/, async c => {
   const id = c.u.searchParams.get('id');
   if (!id) throw httpError(400, 'id_required');
+  store.assertNotBanned(id);
   const cid = store.memberOf.get(id);
   const clan = cid && store.clans.get(cid);
   if (!clan) return { ok: true, clanId: null };
@@ -638,7 +656,7 @@ route('GET', /^\/clans\/([^/]+)$/, async c => {
 });
 const bossEngine=require('./boss-engine');
 const bossId = value => {if(typeof value!=='string'||!/^[a-f0-9-]{36}$/.test(value))throw httpError(400,'bad_session_id');return value;};
-async function bossSave(pid,key) {const r=await store.getSave(pid,key);if(!r?.data)throw httpError(409,'cloud_save_required');return r;}
+async function bossSave(pid,key) {const r=await store.getSave(pid,key);if(!r?.data)throw httpError(409,'cloud_save_required');antiCheat.inspect(r.data);return r;}
 async function bossReceipt(id,pid) {
   const row=await eventDb.selectOne('boss_receipts',id,'data');
   if(row && row.data.playerId!==pid)throw httpError(403,'forbidden');
@@ -858,3 +876,4 @@ async function stop(sig) {
 }
 ['SIGTERM', 'SIGINT'].forEach(s => process.on(s, () => stop(s)));
 process.on('unhandledRejection', e => console.error('[unhandledRejection]', e));
+
