@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const sb = require('./supabase');
+const antiCheat = require('./anti-cheat');
 
 /* ---------- Константы (совпадают с клиентом: core.js) ---------- */
 const SHARED_CLAN = 'global_astoria_clan';
@@ -32,6 +33,10 @@ const MAX_SAVE_BYTES = 400 * 1024;
 const clanMaxMembers = lvl => Math.max(10, 10 + (lvl - 1)) + (lvl >= 10 ? 1 : 0);   // MB.clanMaxMembers
 
 /* ---------- Данные ---------- */
+let bannedPlayers = new Set();
+const isBanned = id => bannedPlayers.has(String(id));
+function assertNotBanned(id) { if (isBanned(id)) throw httpError(403, 'account_banned'); }
+async function refreshBans() { const rows = await backend.selectAll('player_bans','id'); bannedPlayers = new Set(rows.map(r=>String(r.id))); }
 const players = new Map();      // id -> профиль (+ keyHash, named)
 const clans = new Map();        // id -> клан
 const memberOf = new Map();     // playerId -> clanId (кроме общего системного клана)
@@ -83,7 +88,7 @@ let fileDb = null;
 function fileLoad() {
   if (fileDb) return fileDb;
   try { fileDb = JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch (e) { fileDb = {}; }
-  ['profiles', 'clans', 'saves', 'clan_meta', 'orders'].forEach(t => { fileDb[t] = fileDb[t] || {}; });
+  ['profiles', 'clans', 'saves', 'clan_meta', 'orders', 'player_bans'].forEach(t => { fileDb[t] = fileDb[t] || {}; });
   return fileDb;
 }
 function fileSave() {
@@ -135,6 +140,7 @@ function reindexMembers() {
 /* ---------- Загрузка ---------- */
 async function init() {
   const t0 = Date.now();
+  await refreshBans();
   const prof = await backend.selectAll('profiles', 'id,data');
   const cl = await backend.selectAll('clans', 'id,data');
   let meta = [];
@@ -175,7 +181,7 @@ async function init() {
 /** Загрузка с повторами: пока не удалась — сервер отвечает 503, а не работает с пустыми данными. */
 async function start() {
   for (let attempt = 1; ; attempt++) {
-    try { await init(); return; } catch (e) {
+    try { await init(); setInterval(()=>refreshBans().catch(e=>console.error('[bans] refresh failed',e.message)), 30000).unref(); return; } catch (e) {
       loadError = e.message;
       console.error('[store] load failed (attempt ' + attempt + '): ' + e.message);
       await new Promise(r => setTimeout(r, Math.min(30000, 2000 * attempt)));
@@ -238,6 +244,7 @@ let keyDeriver = null;
 function setKeyDeriver(fn) { keyDeriver = typeof fn === 'function' ? fn : null; }
 function derivedHash(playerId) { const k = keyDeriver && keyDeriver(playerId); return k ? hashKey(k) : null; }
 function authPlayer(playerId, key) {
+  if (isBanned(playerId)) return {ok:false,status:403,code:'account_banned'};
   if (!validPlayerId(playerId)) return { ok: false, status: 400, code: 'bad_player_id' };
   const dh = derivedHash(playerId);
   if (/^ya_/i.test(playerId) && !dh) return {ok:false,status:403,code:'auth_required'};
@@ -277,6 +284,7 @@ function requireStrongAuth(playerId, key) {
 }
 
 function upsertPlayer(p) {
+  if(p) assertNotBanned(p.id);
   if (!p || !validPlayerId(String(p.id || ''))) return null;
   const id = String(p.id);
   let prev = players.get(id);
@@ -310,13 +318,13 @@ function upsertPlayer(p) {
   return row;
 }
 const publicProfile = p => p && { id: p.id, name: p.name, power: p.power, level: p.level, avatar: p.avatar || 'viking', unlocked: p.unlocked || ['viking'], heroLevels: p.heroLevels || {}, verified: !!p.verified, ts: p.updatedAt };
-const getPlayer = id => publicProfile(players.get(String(id || '')));
+const getPlayer = id => isBanned(id) ? null : publicProfile(players.get(String(id || '')));
 
 /** Рейтинг. Гости (plr_*) ТЕПЕРЬ тоже в списке: идентификатор площадки может быть недоступен (песочница, SDK не распознан),
  *  и тогда исключение гостей оставляло каждому игроку рейтинг из одного себя. */
 function getRating(by, limit) {
   const key = by === 'level' ? 'level' : 'power';
-  const list = [...players.values()].filter(p => p.named && p.name && !BANNED_ID_RE.test(p.id))
+  const list = [...players.values()].filter(p => p.named && p.name && !isBanned(p.id) && !BANNED_ID_RE.test(p.id))
     .sort((a, b) => (b[key] || 0) - (a[key] || 0) || (b.power || 0) - (a.power || 0) || (a.id < b.id ? -1 : 1))
     .slice(0, Math.min(100, limit || 50));
   return list.map((p, i) => Object.assign({ rank: i + 1 }, publicProfile(p), { ts: undefined, verified: undefined }));
@@ -346,6 +354,7 @@ function createClan(id, fields) {
   return c;
 }
 function addMember(clan, player, role) {
+  assertNotBanned(player.id);
   let m = clan.members.find(x => x.id === player.id);
   if (!m) {
     m = { id: player.id, name: cleanText(player.name, 24, 'Игрок'), role: role || 'member', contrib: 0, bossDmg: 0, power: clampInt(player.power, 0, 1e9, 0), joinedAt: Date.now() };
@@ -418,7 +427,7 @@ function addClanExp(clan, amount) {
  *  Без viewerId (рассылка по WebSocket) этих ключей нет совсем: клиент не затирает свои локальные данные пустыми. */
 function publicClan(clan, viewerId) {
   const rank = m => (m.role === 'leader' ? 3e12 : m.role === 'officer' ? 2e12 : 0) + (m.bossDmg || 0) * 1e3 + (m.contrib || 0);
-  let members = clan.members.slice().sort((a, b) => rank(b) - rank(a));
+  let members = clan.members.filter(m=>!isBanned(m.id)).sort((a, b) => rank(b) - rank(a));
   if (members.length > SNAPSHOT_MEMBERS) {
     const top = members.slice(0, SNAPSHOT_MEMBERS);
     const me = viewerId && members.find(m => m.id === viewerId);
@@ -430,7 +439,7 @@ function publicClan(clan, viewerId) {
     lvl: clan.lvl, exp: clan.exp, pts: clan.pts || 0,
     bossHp: clan.bossHp, bossLvl: clan.bossLvl, bossWeek: clan.bossWeek, bossDefeatedThisWeek: !!clan.bossDefeatedThisWeek,
     recruit: clan.recruit || 'free', actPts: clan.actPts || 0, builds: clan.builds || {},
-    membersTotal: clan.members.length, maxMembers: clanMaxMembers(clan.lvl),
+    membersTotal: clan.members.filter(m=>!isBanned(m.id)).length, maxMembers: clanMaxMembers(clan.lvl),
     members: members.map(m => ({ id: m.id, name: m.name, role: m.role || 'member', contrib: m.contrib || 0, bossDmg: m.bossDmg || 0, power: m.power || 0 })),
     bossRewards: clan.bossRewards || [], mvpPending: clan.mvpPending || null, updatedAt: clan.updatedAt
   };
@@ -446,9 +455,9 @@ function publicClan(clan, viewerId) {
 function topClans(limit) {
   const list = [];
   for (const c of clans.values()) {
-    if (c.system || !c.members.length) continue;
+    if (c.system || !c.members.some(m=>!isBanned(m.id))) continue;
     list.push({ id: c.id, name: c.name, desc: c.desc || '', icon: c.icon || 'axes_red', lvl: c.lvl || 1, members: c.members.length, maxMembers: clanMaxMembers(c.lvl),
-      power: c.members.reduce((s, m) => s + (m.power || 0), 0), emblem: c.emblem || null, recruit: c.recruit || 'free', bossDefeated: !!c.bossDefeatedThisWeek });
+      power: c.members.filter(m=>!isBanned(m.id)).reduce((s, m) => s + (m.power || 0), 0), emblem: c.emblem || null, recruit: c.recruit || 'free', bossDefeated: !!c.bossDefeatedThisWeek });
   }
   list.sort((a, b) => b.power - a.power || b.lvl - a.lvl || (a.id < b.id ? -1 : 1));
   return list.slice(0, limit || 100);
@@ -463,6 +472,7 @@ function markTx(txId) {
 
 /* ---------- Облачные сохранения ---------- */
 async function getSave(playerId, key) {
+  assertNotBanned(playerId);
   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
   if (/^ya_/i.test(playerId) && !derivedHash(playerId)) throw httpError(403,'auth_required');
   const meta = saveMeta.get(playerId);
@@ -489,6 +499,7 @@ async function putSave(playerId, key, body) {
   try { return await task; } finally { if(saveWrites.get(playerId)===task) saveWrites.delete(playerId); }
 }
 async function putSaveLocked(playerId, key, body) {
+  assertNotBanned(playerId);
   if (!savesEnabled) throw httpError(503, 'saves_unavailable');
   if (!validPlayerId(playerId)) throw httpError(400, 'bad_player_id');
   if (!key || String(key).length < 16) throw httpError(403, 'auth_required');
@@ -499,7 +510,8 @@ async function putSaveLocked(playerId, key, body) {
   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
   delete data._yooHeroes;
   if (/^ya_/i.test(playerId)) delete data._yaHeroes;
-  const score = clampInt(body.score, 0, 1e9, 0);
+  let score;
+  let previousData = null;
   const meta = saveMeta.get(playerId);
   if (meta) {
     const dh = derivedHash(playerId);
@@ -508,6 +520,7 @@ async function putSaveLocked(playerId, key, body) {
     // защита от затирания: менее продвинутое сохранение (например, новое устройство) не заменяет более продвинутое
 
     const old = await backend.selectOne('saves', playerId, 'data,rev,score,updated_at');
+    previousData = old?.data || null;
     if (old) {
       Object.assign(meta,{rev:old.rev,score:old.score,updatedAt:Date.parse(old.updated_at)||0});
       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
@@ -540,18 +553,25 @@ async function putSaveLocked(playerId, key, body) {
       const next = data.ev;
       if (body.baseRev == null || !next || next.id !== ev.id || (+next.pts||0)<(+ev.pts||0) || (+next.lvl||0)<(+ev.lvl||0) || (+next.runs||0)<(+ev.runs||0)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
     }
-    if (score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
+    
   }
-  if (!meta) delete data._bossRev;
+  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
+  try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
+  if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   const rev = meta ? meta.rev + 1 : 1;
   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
+  if (players.has(playerId)) {
+    const cid=memberOf.get(playerId), derived=antiCheat.profile(data,cid&&clans.get(cid));
+    const p=players.get(playerId); upsertPlayer({...p,...derived,id:playerId,name:data.name||p.name,avatar:data.avatar||p.avatar});
+  }
   return { rev, score };
 }
 
 
 async function commitBoss(args) {
+  assertNotBanned(args.p_player);
   if (!sb.enabled) throw httpError(503,'boss_storage_unavailable');
   const cid=args.p_clan?.id;
   while (flushing) await new Promise(r=>setTimeout(r,10));
@@ -689,6 +709,7 @@ async function adminUnbind(playerId) {
 
 /** Принудительная привязка ключа игрока — только после проверки подписи платформы (Пикабу): старый случайный ключ другого устройства перестаёт действовать. */
 async function forceBindKey(playerId, key) {
+  assertNotBanned(playerId);
   const h = hashKey(key);
   authFails.delete(String(playerId));
   const p = players.get(playerId);
@@ -707,9 +728,10 @@ module.exports = {
   SHARED_CLAN, BOSS_MAX_HP, BOSS_LVL, clanMaxMembers, CLAN_NAME_RE,
   start, shutdown, isReady: () => ready, stats,
   cleanText, httpError, validClanId, validPlayerId, mondayKey,
-  authPlayer, requireAuth, requireStrongAuth,
+  authPlayer, requireAuth, requireStrongAuth, isBanned, assertNotBanned, refreshBans,
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
   getSave, putSave, commitBoss, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
+
