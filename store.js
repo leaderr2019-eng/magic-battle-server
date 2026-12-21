@@ -417,9 +417,15 @@ function tickWeek(clan) {
   touchClan(clan.id);
   return true;
 }
+const CLAN_MAX_LEVEL = 20, CLAN_MAX_EXP = 80 * CLAN_MAX_LEVEL;
+function visibleClanExp(clan) {
+  const exp = Math.max(0, Math.floor(Number(clan.exp) || 0));
+  return clan.lvl >= CLAN_MAX_LEVEL ? Math.min(CLAN_MAX_EXP, exp) : exp;
+}
 function addClanExp(clan, amount) {
-  clan.exp = (clan.exp || 0) + (amount || 0);
-  while (clan.lvl < 20 && clan.exp >= 80 * clan.lvl) { clan.exp -= 80 * clan.lvl; clan.lvl++; clan.pts = (clan.pts || 0) + 1; }
+  clan.exp = Math.max(0, Math.floor(Number(clan.exp) || 0)) + Math.max(0, Math.floor(Number(amount) || 0));
+  while (clan.lvl < CLAN_MAX_LEVEL && clan.exp >= 80 * clan.lvl) { clan.exp -= 80 * clan.lvl; clan.lvl++; clan.pts = (clan.pts || 0) + 1; }
+  clan.exp = visibleClanExp(clan);
 }
 
 /** Представление клана для клиента.
@@ -436,7 +442,7 @@ function publicClan(clan, viewerId) {
   }
   const out = {
     id: clan.id, name: clan.name, desc: clan.desc || '', icon: clan.icon || 'axes_red', emblem: clan.emblem || undefined,
-    lvl: clan.lvl, exp: clan.exp, pts: clan.pts || 0,
+    lvl: clan.lvl, exp: visibleClanExp(clan), pts: clan.pts || 0,
     bossHp: clan.bossHp, bossLvl: clan.bossLvl, bossWeek: clan.bossWeek, bossDefeatedThisWeek: !!clan.bossDefeatedThisWeek,
     recruit: clan.recruit || 'free', actPts: clan.actPts || 0, builds: clan.builds || {},
     membersTotal: clan.members.filter(m=>!isBanned(m.id)).length, maxMembers: clanMaxMembers(clan.lvl),
@@ -734,4 +740,5 @@ module.exports = {
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
   getSave, putSave, commitBoss, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
+
 
