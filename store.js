@@ -137,6 +137,17 @@ function reindexMembers() {
   for (const c of clans.values()) if (!c.system) c.members.forEach(m => { if (!memberOf.has(m.id)) memberOf.set(m.id, c.id); });
 }
 
+/* One-time approved clan rollback, guarded by the investigated snapshot.
+ * Do not change saves, members, boss, activity, or payment data. */
+function restoreInvestigatedClan(c) {
+  if (!c || c.id !== 'clan_mx0qfhg4_exi3' || c.lvl !== 20 || ![13700, 1600].includes(c.exp) || c.pts !== 0) return false;
+  const b = c.builds || {};
+  if (Object.keys(b).length !== 4 || b.bank !== 7 || b.forge !== 4 || b.barracks !== 1 || b.infirmary !== 7) return false;
+  if (!Array.isArray(c.members) || c.members.length !== 5 || c.members.map(m => m.contrib || 0).sort((a,b) => a-b).join(',') !== '0,25,40,155,170') return false;
+  Object.assign(c, { lvl: 4, exp: 315, pts: 0, builds: { infirmary: 3 } });
+  return true;
+}
+
 /* ---------- Загрузка ---------- */
 async function init() {
   const t0 = Date.now();
@@ -166,7 +177,13 @@ async function init() {
       updatedAt: d.updatedAt || d.ts || Date.now()
     }));
   });
-  cl.forEach(r => { const c = normalizeClan(Object.assign({}, r.data || {}, { id: r.id })); if (c) clans.set(c.id, c); });
+  const restored = [];
+  cl.forEach(r => {
+    const c = normalizeClan(Object.assign({}, r.data || {}, { id: r.id }));
+    if (!c) return;
+    if (restoreInvestigatedClan(c)) restored.push(c.id);
+    clans.set(c.id, c);
+  });
   meta.forEach(m => {   // миграция: название/герб из clan_meta, если в самом клане их нет
     const c = clans.get(m.id); if (!c) return;
     if (m.name && (!c.name || c.name === c.id || /^clan_/.test(c.name))) c.name = cleanText(m.name, 20, c.name);
@@ -176,6 +193,13 @@ async function init() {
   if (!clans.has(SHARED_CLAN)) clans.set(SHARED_CLAN, newClan(SHARED_CLAN, 'Astoria'));
   reindexMembers();
   ready = true; loadError = null; stat.loadedAt = Date.now();
+  // Persist the repaired live snapshot; retry through the ordinary dirty-write path.
+  // A second flush after the old Render instance drains prevents a stale shutdown write.
+  for (const id of restored) {
+    touchClan(id);
+    setTimeout(() => { if (clans.has(id)) touchClan(id); }, 60000).unref();
+    console.log('[store] applied approved clan progression rollback');
+  }
   console.log('[store] loaded (' + stat.backend + '): players=' + players.size + ' clans=' + clans.size + ' saves=' + saveMeta.size + ' in ' + (Date.now() - t0) + 'ms');
 }
 /** Загрузка с повторами: пока не удалась — сервер отвечает 503, а не работает с пустыми данными. */
