@@ -10,7 +10,10 @@ const http = require('http');
 const crypto = require('crypto');
 const store = require('./store');
 const antiCheat = require('./anti-cheat');
+const economy = require('./economy');
+const economyActions = require('./economy-actions');
 const pay = require('./pay');
+const paymentV3=require('./payments-v3');
 const pkb = require('./pkb');
 const vk = require('./vk');
 const ya = require('./yandex-games');
@@ -182,7 +185,7 @@ function validClanName(raw) {
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.6.2', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.0-rc.3', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -303,7 +306,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.6.2', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.7.0-rc.3', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -365,17 +368,38 @@ route('POST', /^\/pay\/create$/, async c => {
 route('GET', /^\/pay\/pending$/, async c => {
   const playerId = String(c.u.searchParams.get('playerId') || '');
   store.requireStrongAuth(playerId, c.key);
+  if(!pay.ready())throw httpError(503,'orders_storage_unavailable');
   return { ok: true, list: pay.pending(playerId) };
 });
 route('POST', /^\/pay\/ack$/, async c => {
   const b = await c.json(), playerId = String(b.playerId || '');
   store.requireStrongAuth(playerId, c.key);
+  if(!pay.ready())throw httpError(503,'orders_storage_unavailable');
   return pay.ack(playerId, b.orderId);
 });
 route('GET', /^\/pay\/status$/, async c => {
   const playerId = String(c.u.searchParams.get('playerId') || '');
   store.requireStrongAuth(playerId, c.key);
+  if(!pay.ready())throw httpError(503,'orders_storage_unavailable');
   return Object.assign({ ok: true }, pay.orderStatus(playerId, c.u.searchParams.get('orderId')));
+});
+
+// Staging opt-in only. Do not enable until old pending orders are reconciled.
+route('POST', /^\/pay\/reconcile-v3$/, async c => {
+  const b=await c.json(),id=String(b.playerId||'');store.requireStrongAuth(id,c.key);paymentV3.requireEnabled(id);
+  if(!/^vkp?_\d+$/.test(id))throw httpError(403,'not_platform_account');
+  const list=await pay.reconcileV3(id);return {ok:true,list,save:await store.getSave(id,c.key)};
+});
+route('POST', /^\/pikabu\/prepare-v3$/, async c => {
+  const b=await c.json(),id=String(b.playerId||'');store.requireStrongAuth(id,c.key);paymentV3.requireEnabled(id);
+  if(!pkb.configured()||c.key!==pkb.deriveKey(id))throw httpError(403,'not_platform_account');
+  const save=await store.getSave(id,c.key);if(!save)throw httpError(409,'cloud_save_required');
+  return {ok:true,developerPayload:paymentV3.payloadFor(id,b.productId,crypto.randomUUID())};
+});
+route('POST', /^\/pikabu\/reconcile-v3$/, async c => {
+  const b=await c.json(),id=String(b.playerId||'');store.requireStrongAuth(id,c.key);paymentV3.requireEnabled(id);
+  if(!pkb.configured()||c.key!==pkb.deriveKey(id))throw httpError(403,'not_platform_account');
+  return paymentV3.creditPikabu(id,b.signedData);
 });
 
 /* --- VK Play: единый аккаунт. Ключ игрока выводится из uid платформы (одинаков на всех устройствах),
@@ -488,6 +512,7 @@ route('GET', /^\/clans\/mymembership$/, async c => {
 route('POST', /^\/clans\/([^/]+)\/create$/, async c => {
   const id = dec(c.m[1]), b = await c.json(), player = playerOf(b);
   store.requireAuth(player.id, c.key);
+  if(economyActions.pilot(player.id))throw httpError(409,'update_required');
   if (id === store.SHARED_CLAN) throw httpError(400, 'bad_clan_id');
   const existing = store.getClan(id);
   if (existing) {
@@ -774,25 +799,78 @@ route('POST', /^\/boss\/recover$/, async c=>{
   const receipt=b.sessionId?await bossReceipt(bossId(b.sessionId),pid):null;
   return {ok:true,session:a&&a.expiresAt>Date.now()?a:null,receipt:receipt?{id:receipt.id,reward:receipt.reward,result:receipt.result}:null,save:await bossSave(pid,c.key)};
 });
+// Pilot accounts only: no production player can opt in by modifying a client.
+route('POST', /^\/economy\/action$/, async c => {
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  if(!economyActions.pilot(pid))throw httpError(409,'economy_pilot_disabled');
+  if(!eventDb.enabled)throw httpError(503,'economy_storage_unavailable');
+  const id=economy.receiptId(pid,b.txId),action=b.action;
+  if(!action||typeof action!=='object'||Array.isArray(action))throw httpError(400,'bad_action');
+  const fingerprint=crypto.createHash('sha256').update(JSON.stringify(action)).digest('hex');
+  const prior=(await eventDb.selectOne('economy_receipts',id,'data'))?.data;
+  if(prior){if(prior.playerId!==pid||prior.fingerprint!==fingerprint)throw httpError(409,'tx_mismatch');return {...await bossResponse(pid,c.key,prior,prior.clanId?store.getClan(prior.clanId):null),duplicate:true};}
+  const sv=await bossSave(pid,c.key);
+  if(b.baseRev!==sv.rev)throw httpError(409,'stale',{rev:sv.rev});
+  const cid=store.memberOf.get(pid),clan=cid?getClanOr404(cid):null;
+  let createClan=null;
+  if(action.kind==='clan_create'){
+    if(cid||!store.validClanId(action.clanId)||action.clanId===store.SHARED_CLAN||store.getClan(action.clanId))throw httpError(409,'clan_create_unavailable');
+    const name=validClanName(action.name);if(store.nameTaken(name,action.clanId))throw httpError(409,'name_taken');
+    createClan=store.draftClan(action.clanId,{name,desc:action.desc,icon:action.icon,emblem:action.emblem,recruit:action.recruit});
+    createClan.members.push({id:pid,name:store.cleanText(sv.data.name,24,'Игрок'),role:'leader',contrib:0,bossDmg:0,power:antiCheat.profile(sv.data,null).power,joinedAt:Date.now()});
+  }
+  const opts={clan,createClan,playerId:pid,giftEnabled:String(process.env.ECONOMY_PILOT_GIFT_IDS||'').split(',').includes(pid),adsEnabled:String(process.env.ECONOMY_PILOT_AD_IDS||'').split(',').includes(pid)};
+  const prepared=economyActions.action(sv.data,action,opts);
+  antiCheat.inspect(prepared.data);
+  if(JSON.stringify(prepared.data).length>400*1024)throw httpError(413,'save_too_large');
+  const receipt={id,playerId:pid,fingerprint,kind:action.kind,clanId:prepared.clan?.id||null,index:action.kind==='clan_chest'?action.index:null,ts:Date.now(),reward:prepared.reward};
+  await store.commitBoss({p_player:pid,p_rev:sv.rev,p_data:prepared.data,p_score:Math.max(sv.score,bossEngine.score(prepared.data)),p_id:id,p_result:receipt,p_clan:prepared.clan},'mb_economy_action');
+  return bossResponse(pid,c.key,receipt,prepared.clan?store.getClan(prepared.clan.id):null);
+});
+// New clients opt into the transactional protocol. No changes to legacy
+// donations until every published platform supports v2.
+route('POST', /^\/clans\/([^/]+)\/donate-v2$/, async c => {
+  const b=await c.json(), pid=playerOf(b).id, cid=dec(c.m[1]);
+  store.requireStrongAuth(pid,c.key);
+  if(!eventDb.enabled)throw httpError(503,'economy_storage_unavailable');
+  const id=economy.receiptId(pid,b.txId), count=economy.donationCount(b.count);
+  const old=(await eventDb.selectOne('economy_receipts',id,'data'))?.data;
+  if(old){
+    if(old.playerId!==pid||old.clanId!==cid||old.count!==count)throw httpError(409,'tx_mismatch');
+    return {...await bossResponse(pid,c.key,old,store.getClan(cid)),duplicate:true};
+  }
+  const clan=getClanOr404(cid),sv=await bossSave(pid,c.key);
+  if(Number(b.baseRev)!==sv.rev)throw httpError(409,'stale',{rev:sv.rev});
+  const prepared=economy.prepareDonation(sv.data,clan,pid,count,store.addClanExp);
+  const receipt={id,playerId:pid,clanId:cid,count,ts:Date.now(),reward:prepared.reward};
+  await store.commitBoss({p_player:pid,p_rev:sv.rev,p_data:prepared.data,p_score:sv.score,p_id:id,p_result:receipt,p_clan:prepared.clan},'mb_economy_donate');
+  const committed=store.getClan(cid);
+  broadcast(committed,{kind:'donate',playerName:committed.members.find(m=>m.id===pid)?.name,count});
+  return bossResponse(pid,c.key,receipt,committed);
+});
 route('POST', /^\/clans\/([^/]+)\/donate$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
   const b = await c.json(), player = playerOf(b);
   store.requireAuth(player.id, c.key);
-  if (b.txId && !store.markTx('donate_' + String(b.txId).slice(0, 80))) return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id) };
+  if (economyActions.pilot(player.id)||process.env.ECONOMY_REQUIRE_V2 === '1') throw httpError(409,'update_required');
+  if (b.txId && !store.markTx('donate_' + player.id + ':' + String(b.txId).slice(0, 80))) return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id) };
   const count = Math.max(1, Math.min(50, Math.floor(+b.count || 1)));
   const member = memberForAction(clan, player);
   member.contrib = (member.contrib || 0) + 10 * count; clan.actPts = (clan.actPts || 0) + 10 * count;
   store.addClanExp(clan, 25 * count);
   store.touchClan(clan.id); broadcast(clan, { kind: 'donate', playerName: member.name, count });
+  console.log('[economy-observe]',JSON.stringify({source:'legacy_donation',playerId:player.id,clanId:clan.id,count}));
   return { ok: true, clan: store.publicClan(clan, player.id) };
 });
 route('POST', /^\/clans\/([^/]+)\/build$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
   const b = await c.json(), player = playerOf(b), key = String(b.buildKey || '');
   store.requireAuth(player.id, c.key);
-  if (!/^[A-Za-z0-9_]{1,32}$/.test(key)) throw httpError(400, 'bad_build');
-  if (b.txId && !store.markTx('build_' + String(b.txId).slice(0, 80))) return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id) };
-  memberForAction(clan, player);
+  if (!bossEngine.MB.CLAN_BUILDINGS.some(x=>x.key===key)) throw httpError(400, 'bad_build');
+  if (b.txId && !store.markTx('build_' + player.id + ':' + String(b.txId).slice(0, 80))) return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id) };
+  const member=clan.members.find(m=>m.id===player.id);
+  if(!member || member.role!=='leader') throw httpError(403,'not_leader');
   if ((clan.pts || 0) < 1) throw httpError(400, 'no_points', { clan: store.publicClan(clan, player.id) });
   const cur = clan.builds[key] || 0;
   if (cur >= 20) throw httpError(400, 'max_level', { clan: store.publicClan(clan, player.id) });
@@ -804,6 +882,7 @@ route('POST', /^\/clans\/([^/]+)\/chest$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
   const b = await c.json(), player = playerOf(b), idx = Math.floor(+b.chestIdx);
   store.requireAuth(player.id, c.key);
+  if(economyActions.pilot(player.id))throw httpError(409,'update_required');
   if (!(idx >= 0 && idx < CHEST_PTS.length)) throw httpError(400, 'bad_chest');
   memberForAction(clan, player);
   if ((clan.actPts || 0) < CHEST_PTS[idx]) throw httpError(400, 'not_enough_points', { clan: store.publicClan(clan, player.id) });
@@ -832,9 +911,9 @@ async function handle(req, res) {
       if (!r.opts.open && !store.isReady()) return send(res, 503, { ok: false, error: 'starting', retryAfter: 5 }, { 'Retry-After': '5' });
       let cached = null;
       const ctx = { req, res, u, m, key, json: (limit) => cached || (cached = readJson(req, limit || 64 * 1024)), raw: (limit) => readRaw(req, limit || 16 * 1024) };
-      const gated=/^\/(clans|boss|players|rating|auth)(\/|$)/.test(pathname);
+      const gated=/^\/(clans|boss|players|rating|auth|economy)(\/|$)/.test(pathname);
       // Read request before acquiring the shared clan lock.
-      if(gated&&req.method==='POST') await ctx.json();
+      if(gated&&req.method==='POST') await ctx.json(pathname==='/economy/action'?512*1024:undefined);
       return send(res,200,await (gated?serializedClan(()=>r.fn(ctx)):r.fn(ctx)));
     }
     throw httpError(404, 'not_found');

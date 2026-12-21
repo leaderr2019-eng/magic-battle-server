@@ -18,6 +18,7 @@
 'use strict';
 const crypto = require('crypto');
 const pay = require('./pay');
+const v3=require('./payments-v3');
 
 const APP_ID = String(process.env.VK_APP_ID || '54930054').trim();
 const SECRET = String(process.env.VK_SECRET || '').trim();
@@ -76,7 +77,9 @@ function signNotification(params) {
 }
 
 /** body — сырая строка тела POST (application/x-www-form-urlencoded). Возвращает объект JSON-ответа для VK. */
-async function onPayment(body) {
+let paymentQueue=Promise.resolve();
+function onPayment(body){const task=paymentQueue.then(()=>paymentLocked(body));paymentQueue=task.catch(()=>{});return task;}
+async function paymentLocked(body) {
   if (!SECRET) return err(2, 'not_configured', false);                                  // временная ошибка: VK повторит запрос
   const params = {};
   let sp; try { sp = new URLSearchParams(String(body || '')); } catch (e) { return err(11, 'bad_params', true); }
@@ -99,6 +102,7 @@ async function onPayment(body) {
   }
 
   if (type === 'order_status_change') {
+    if(!pay.ready())return err(2,'retry',false);
     const orderId = String(params.order_id || '');
     const uid = String(params.user_id || '');
     if (!/^\d{1,20}$/.test(orderId) || !/^\d{1,20}$/.test(uid)) return err(11, 'bad_params', true);
@@ -113,15 +117,16 @@ async function onPayment(body) {
       if (!prod) return err(20, 'item_not_found', true);
       if (prod.hero && pay.ownsHero(playerId, item)) return err(21, 'already_owned', true);   // VK отменит заказ, голоса не спишутся
       const o = { id, playerId, vkUid: uid, product: item, amount: +params.item_price || prod.votes, currency: 'VOTES', status: 'paid', tid: id, test: isTest, vkOrderId: orderId, createdAt: Date.now(), paidAt: Date.now(), paidSum: String(params.item_price || prod.votes) };
+      if(v3.enabled(playerId))o.deliveryMode='server_v3';
       if (+params.item_price && +params.item_price !== prod.votes) console.warn('[vk] цена в заказе ' + params.item_price + ' ≠ каталогу ' + prod.votes + ' (item=' + item + ') — возможен устаревший кэш get_item');
       try { await pay.recordExternalOrder(o); } catch (e) { console.error('[vk] save', e.message); return err(2, 'retry', false); }
       return ok;
     }
     if (params.status === 'refunded') {                                                  // возврат инициирует поддержка VK; товар у игрока нужно снять вручную (см. README)
       if (prev && prev.status !== 'refunded') {
-        prev.status = 'refunded'; prev.refundedAt = Date.now();
+        const refunded={...prev,status:'refunded',refundedAt:Date.now()};
         console.warn('[vk] ВОЗВРАТ заказа ' + id + ' игрок ' + playerId + ' товар ' + item + ' — снимите товар вручную');
-        try { await pay.recordExternalOrder(prev); } catch (e) { return err(2, 'retry', false); }
+        try { await pay.recordExternalOrder(refunded); } catch (e) { return err(2, 'retry', false); }
       }
       return ok;
     }
@@ -131,3 +136,4 @@ async function onPayment(body) {
 }
 
 module.exports = { verifyLaunchParams, deriveKey, onPayment, signNotification, playerIdOf, CATALOG, configured, APP_ID };
+

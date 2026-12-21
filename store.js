@@ -16,6 +16,8 @@ const path = require('path');
 const crypto = require('crypto');
 const sb = require('./supabase');
 const antiCheat = require('./anti-cheat');
+const economy = require('./economy');
+const economyActions = require('./economy-actions');
 
 /* ---------- Константы (совпадают с клиентом: core.js) ---------- */
 const SHARED_CLAN = 'global_astoria_clan';
@@ -340,7 +342,7 @@ function nameTaken(name, exceptId) {
   for (const c of clans.values()) if (!c.system && c.id !== exceptId && c.members.length && c.name.toLowerCase() === n) return true;
   return false;
 }
-function createClan(id, fields) {
+function draftClan(id, fields) {
   if (!validClanId(id)) throw httpError(400, 'bad_clan_id');
   if (clans.size >= MAX_CLANS) throw httpError(429, 'clan_limit');
   const c = newClan(id, fields.name);
@@ -349,10 +351,9 @@ function createClan(id, fields) {
   c.desc = cleanText(fields.desc, 200, '');
   c.icon = cleanText(fields.icon, 32, 'axes_red');
   if (['free', 'apply', 'closed'].indexOf(fields.recruit) >= 0) c.recruit = fields.recruit;
-  clans.set(id, c);
-  touchClan(id);
   return c;
 }
+function createClan(id,fields){const c=draftClan(id,fields);clans.set(id,c);touchClan(id);return c;}
 function addMember(clan, player, role) {
   assertNotBanned(player.id);
   let m = clan.members.find(x => x.id === player.id);
@@ -417,9 +418,15 @@ function tickWeek(clan) {
   touchClan(clan.id);
   return true;
 }
+const CLAN_MAX_LEVEL = 20, CLAN_MAX_EXP = 80 * CLAN_MAX_LEVEL;
+function visibleClanExp(clan) {
+  const exp = Math.max(0, Math.floor(Number(clan.exp) || 0));
+  return clan.lvl >= CLAN_MAX_LEVEL ? Math.min(CLAN_MAX_EXP, exp) : exp;
+}
 function addClanExp(clan, amount) {
-  clan.exp = (clan.exp || 0) + (amount || 0);
-  while (clan.lvl < 20 && clan.exp >= 80 * clan.lvl) { clan.exp -= 80 * clan.lvl; clan.lvl++; clan.pts = (clan.pts || 0) + 1; }
+  clan.exp = Math.max(0, Math.floor(Number(clan.exp) || 0)) + Math.max(0, Math.floor(Number(amount) || 0));
+  while (clan.lvl < CLAN_MAX_LEVEL && clan.exp >= 80 * clan.lvl) { clan.exp -= 80 * clan.lvl; clan.lvl++; clan.pts = (clan.pts || 0) + 1; }
+  clan.exp = visibleClanExp(clan);
 }
 
 /** Представление клана для клиента.
@@ -436,7 +443,7 @@ function publicClan(clan, viewerId) {
   }
   const out = {
     id: clan.id, name: clan.name, desc: clan.desc || '', icon: clan.icon || 'axes_red', emblem: clan.emblem || undefined,
-    lvl: clan.lvl, exp: clan.exp, pts: clan.pts || 0,
+    lvl: clan.lvl, exp: visibleClanExp(clan), pts: clan.pts || 0,
     bossHp: clan.bossHp, bossLvl: clan.bossLvl, bossWeek: clan.bossWeek, bossDefeatedThisWeek: !!clan.bossDefeatedThisWeek,
     recruit: clan.recruit || 'free', actPts: clan.actPts || 0, builds: clan.builds || {},
     membersTotal: clan.members.filter(m=>!isBanned(m.id)).length, maxMembers: clanMaxMembers(clan.lvl),
@@ -508,6 +515,8 @@ async function putSaveLocked(playerId, key, body) {
   const data = body && body.data;
   if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
+  const pilotInput=economyActions.pilot(playerId)?JSON.parse(JSON.stringify(data)):null;
+  delete data._payHeroes;
   delete data._yooHeroes;
   if (/^ya_/i.test(playerId)) delete data._yaHeroes;
   let score;
@@ -521,6 +530,7 @@ async function putSaveLocked(playerId, key, body) {
 
     const old = await backend.selectOne('saves', playerId, 'data,rev,score,updated_at');
     previousData = old?.data || null;
+    if(pilotInput)economyActions.guardPilot(previousData,pilotInput,body.baseRev,old?.rev);
     if (old) {
       Object.assign(meta,{rev:old.rev,score:old.score,updatedAt:Date.parse(old.updated_at)||0});
       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
@@ -536,6 +546,14 @@ async function putSaveLocked(playerId, key, body) {
           if(!Array.isArray(data.unlocked) || !old.data._yaHeroes.every(h=>data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
           data._yaHeroes=old.data._yaHeroes;
         }
+      }
+      if(old.data?._payCreditRev!=null){
+        if(Number(body.baseRev)!==meta.rev||Number(data._payCreditRev)!==Number(old.data._payCreditRev))throw httpError(409,'stale',{rev:meta.rev});
+        data._payCreditRev=old.data._payCreditRev;
+      }else delete data._payCreditRev;
+      if(Array.isArray(old.data?._payHeroes)){
+        if(!Array.isArray(data.unlocked)||!old.data._payHeroes.every(h=>data.unlocked.includes(h)))throw httpError(409,'stale',{rev:meta.rev});
+        data._payHeroes=old.data._payHeroes;
       }
       if (Array.isArray(old.data?._yooHeroes)) {
         if (!Array.isArray(data.unlocked) || !old.data._yooHeroes.every(h => data.unlocked.includes(h))) throw httpError(409,'stale',{rev:meta.rev});
@@ -555,13 +573,15 @@ async function putSaveLocked(playerId, key, body) {
     }
     
   }
-  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; }
+  if (!meta) { delete data._payCreditRev; requireStrongAuth(playerId,key); if(pilotInput)throw httpError(409,'pilot_bootstrap_required'); delete data._bossRev; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
   if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
   const rev = meta ? meta.rev + 1 : 1;
   try { await backend.upsert('saves', [{ id: playerId, key_hash: h, score, rev, data, updated_at: new Date().toISOString() }]); } catch(e) { if (/stale save revision|stale purchase revision/.test(e.message)) throw httpError(409,'stale'); throw e; }   // сквозная запись
   saveMeta.set(playerId, { keyHash: h, score, rev, updatedAt: Date.now() });
+  const delta=economy.delta(previousData,data);
+  if(delta) console.log('[economy-observe]',JSON.stringify({playerId,rev,source:'cloud_unverified',delta}));
   if (players.has(playerId)) {
     const cid=memberOf.get(playerId), derived=antiCheat.profile(data,cid&&clans.get(cid));
     const p=players.get(playerId); upsertPlayer({...p,...derived,id:playerId,name:data.name||p.name,avatar:data.avatar||p.avatar});
@@ -570,7 +590,7 @@ async function putSaveLocked(playerId, key, body) {
 }
 
 
-async function commitBoss(args) {
+async function commitBoss(args, rpcName='mb_boss_commit') {
   assertNotBanned(args.p_player);
   if (!sb.enabled) throw httpError(503,'boss_storage_unavailable');
   const cid=args.p_clan?.id;
@@ -581,18 +601,18 @@ async function commitBoss(args) {
   }
   bossCommitBusy=true;
   try {
-    const receipt=await sb.rpc('mb_boss_commit',args);
-    if(cid) clans.set(cid,args.p_clan);
+    const receipt=await sb.rpc(rpcName,args);
+    if(cid){clans.set(cid,args.p_clan);if(args.p_result?.kind==='clan_create')memberOf.set(args.p_player,cid);}
     const meta=saveMeta.get(args.p_player);
     if(meta) Object.assign(meta,{rev:receipt.rev,score:receipt.score,updatedAt:Date.now()});
     return receipt;
   } catch(e) {
     // An RPC timeout does not establish whether the transaction committed. Reload the clan before any further write.
     if(cid) {
-      try {const actual=await backend.selectOne('clans',cid,'data');if(!actual?.data)throw Error('missing clan');clans.set(cid,normalizeClan(actual.data));dirty.clans.delete(cid);}
+      try {const actual=await backend.selectOne('clans',cid,'data');if(!actual?.data){if(args.p_result?.kind!=='clan_create')throw Error('missing clan');}else{clans.set(cid,normalizeClan(actual.data));if(args.p_result?.kind==='clan_create')reindexMembers();dirty.clans.delete(cid);}}
       catch(reload) {ready=false;loadError='boss commit uncertain; restart required';console.error('[boss recovery]',reload.message);}
     }
-    if(/stale save revision|boss active|duplicate boss receipt/.test(e.message))throw httpError(409,'stale');
+    if(/stale save revision|boss active|duplicate boss receipt|duplicate economy receipt/.test(e.message))throw httpError(409,'stale');
     throw httpError(503,'boss_storage_unavailable');
   } finally {bossCommitBusy=false;if(dirty.clans.size||dirty.players.size||dirty.deletedClans.size)schedule();}
 }
@@ -730,7 +750,7 @@ module.exports = {
   cleanText, httpError, validClanId, validPlayerId, mondayKey,
   authPlayer, requireAuth, requireStrongAuth, isBanned, assertNotBanned, refreshBans,
   upsertPlayer, getPlayer, getRating,
-  getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
+  getClan, nameTaken, createClan, draftClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
   getSave, putSave, commitBoss, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
