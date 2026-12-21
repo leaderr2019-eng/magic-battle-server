@@ -17,6 +17,7 @@ const crypto = require('crypto');
 const sb = require('./supabase');
 const antiCheat = require('./anti-cheat');
 const economy = require('./economy');
+const economyActions = require('./economy-actions');
 
 /* ---------- Константы (совпадают с клиентом: core.js) ---------- */
 const SHARED_CLAN = 'global_astoria_clan';
@@ -509,6 +510,7 @@ async function putSaveLocked(playerId, key, body) {
   const data = body && body.data;
   if (!data || typeof data !== 'object') throw httpError(400, 'data_required');
   if (JSON.stringify(data).length > MAX_SAVE_BYTES) throw httpError(413, 'save_too_large');
+  const pilotInput=economyActions.pilot(playerId)?JSON.parse(JSON.stringify(data)):null;
   delete data._yooHeroes;
   if (/^ya_/i.test(playerId)) delete data._yaHeroes;
   let score;
@@ -522,6 +524,7 @@ async function putSaveLocked(playerId, key, body) {
 
     const old = await backend.selectOne('saves', playerId, 'data,rev,score,updated_at');
     previousData = old?.data || null;
+    if(pilotInput)economyActions.guardPilot(previousData,pilotInput,body.baseRev,old?.rev);
     if (old) {
       Object.assign(meta,{rev:old.rev,score:old.score,updatedAt:Date.parse(old.updated_at)||0});
       if ((body.baseRev != null && Number(body.baseRev)!==meta.rev) || (old.data && old.data._yooCreditRev != null && Number(body.baseRev)!==meta.rev)) throw httpError(409,'stale',{score:meta.score,rev:meta.rev});
@@ -556,7 +559,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     
   }
-  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; }
+  if (!meta) { requireStrongAuth(playerId,key); if(pilotInput)throw httpError(409,'pilot_bootstrap_required'); delete data._bossRev; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
   if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });

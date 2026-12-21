@@ -43,3 +43,50 @@ Full economy enforcement requires authoritative issuance/spending for resources,
 energy, purchases, inventory, and battle rewards. Existing server tests use a
 REST mock; real PostgreSQL and actual platform purchases have not been tested.
 This is RC1 and must not be presented as complete anti-cheat protection.
+
+## RC2 — authoritative action and battle pilot
+- New endpoint POST /economy/action with {playerId, txId, baseRev, action}.
+  Only explicitly configured synthetic IDs matching econ_test_* are enabled.
+  Do not set ECONOMY_PILOT_IDS in production. Existing players are unchanged.
+- Accounts must already have a saved baseline; activation never initializes or
+  recalculates their balance. Pilot cloud uploads may change preferences only.
+  No client-submitted currency, item, XP, reward, or progression mutation is
+  accepted; unported operations are intentionally unavailable in this cohort.
+- Shop product IDs are stable catalog IDs (chest_blue, ore_100, pot_s,
+  clan_sparks_1000, pack_viking_leg etc.). Server calculates costs, rewards,
+  and chest random values. No real-money grant is exposed in this endpoint.
+- Upgrade, rank, scrap, talent/reset, equip/unequip, lock, team, skin, potions,
+  energy refresh and elixir, daily reward, quest reward, gift (explicit eligibility),
+  and event purchase all use the same persistent transaction receipts.
+- Battle_start validates the selected stage, boss, lair, arena, or event squad
+  and commits consumption before starting. Battle_finish uses the stored
+  seed/snapshot and legal hero actions, including multi-wave event transitions
+  and reserve swaps. Client-reported victory, damage, points, and reward
+  quantities are ignored. A surrendered ordinary fight gets no reward.
+- The authoritative save includes an active session; if the request times out
+  retry with the same txId and exact payload. If a start receipt is returned
+  after the session is finished, the latest save is authoritative and its
+  active-session field must be checked before resuming.
+- RPC has row locking, save-revision CAS, receipt insertion, and preservation
+  of payment markers/owned heroes. Apply economy-v2.sql before
+  economy-actions.sql on a staging database. Validate actual SQL triggers
+  and row locks there; REST mock tests do not prove PostgreSQL behavior.
+
+### Still required before production
+- Implement actual client UI integration and action journaling on all platforms,
+  including deterministic battle seed handling, tutorial recovery, offline
+  migration, delayed saves, and restoring an active session. Existing client
+  UI still uses the legacy paths. Do not enable the strict pilot for real users.
+- Verify old receipt credits and payment reconciliation with real platform
+  sandbox/production test purchases. VK/Pikabu legacy client-local grants and
+  ad rewards require provider-confirmed fulfillment; no generic client grant
+  endpoint is allowed. Preserve YooKassa/Yandex server credit mechanisms.
+- Clan creation, clan activity chest, MVP reward, and outstanding event
+  reward claims still require dedicated transactional integrations.
+- Review timezone parity for daily rewards, event timing, and migrated
+  timestamps, plus large inventories, offline progress, and existing saves.
+- Before any live rollout, backup and provide a non-destructive reconciliation
+  path, exercise realistic platform clients, and retain legacy access until
+  all supported clients have upgraded.
+
+RC2 remains a draft. No production deployment, migration, or player changes.

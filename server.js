@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const store = require('./store');
 const antiCheat = require('./anti-cheat');
 const economy = require('./economy');
+const economyActions = require('./economy-actions');
 const pay = require('./pay');
 const pkb = require('./pkb');
 const vk = require('./vk');
@@ -183,7 +184,7 @@ function validClanName(raw) {
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.0-rc.1', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.0-rc.2', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -304,7 +305,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.7.0-rc.1', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.7.0-rc.2', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -775,6 +776,27 @@ route('POST', /^\/boss\/recover$/, async c=>{
   const receipt=b.sessionId?await bossReceipt(bossId(b.sessionId),pid):null;
   return {ok:true,session:a&&a.expiresAt>Date.now()?a:null,receipt:receipt?{id:receipt.id,reward:receipt.reward,result:receipt.result}:null,save:await bossSave(pid,c.key)};
 });
+// Pilot accounts only: no production player can opt in by modifying a client.
+route('POST', /^\/economy\/action$/, async c => {
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  if(!economyActions.pilot(pid))throw httpError(409,'economy_pilot_disabled');
+  if(!eventDb.enabled)throw httpError(503,'economy_storage_unavailable');
+  const id=economy.receiptId(pid,b.txId),action=b.action;
+  if(!action||typeof action!=='object'||Array.isArray(action))throw httpError(400,'bad_action');
+  const fingerprint=crypto.createHash('sha256').update(JSON.stringify(action)).digest('hex');
+  const prior=(await eventDb.selectOne('economy_receipts',id,'data'))?.data;
+  if(prior){if(prior.playerId!==pid||prior.fingerprint!==fingerprint)throw httpError(409,'tx_mismatch');return {...await bossResponse(pid,c.key,prior,null),duplicate:true};}
+  const sv=await bossSave(pid,c.key);
+  if(b.baseRev!==sv.rev)throw httpError(409,'stale',{rev:sv.rev});
+  const cid=store.memberOf.get(pid),clan=cid?store.getClan(cid):null;
+  const prepared=economyActions.action(sv.data,action,{clan,giftEnabled:String(process.env.ECONOMY_PILOT_GIFT_IDS||'').split(',').includes(pid)});
+  antiCheat.inspect(prepared.data);
+  if(JSON.stringify(prepared.data).length>400*1024)throw httpError(413,'save_too_large');
+  const receipt={id,playerId:pid,fingerprint,kind:action.kind,ts:Date.now(),reward:prepared.reward};
+  await store.commitBoss({p_player:pid,p_rev:sv.rev,p_data:prepared.data,p_score:Math.max(sv.score,bossEngine.score(prepared.data)),p_id:id,p_result:receipt,p_clan:null},'mb_economy_action');
+  return bossResponse(pid,c.key,receipt,null);
+});
 // New clients opt into the transactional protocol. No changes to legacy
 // donations until every published platform supports v2.
 route('POST', /^\/clans\/([^/]+)\/donate-v2$/, async c => {
@@ -800,7 +822,7 @@ route('POST', /^\/clans\/([^/]+)\/donate$/, async c => {
   const clan = getClanOr404(dec(c.m[1]));
   const b = await c.json(), player = playerOf(b);
   store.requireAuth(player.id, c.key);
-  if (process.env.ECONOMY_REQUIRE_V2 === '1') throw httpError(409,'update_required');
+  if (economyActions.pilot(player.id)||process.env.ECONOMY_REQUIRE_V2 === '1') throw httpError(409,'update_required');
   if (b.txId && !store.markTx('donate_' + player.id + ':' + String(b.txId).slice(0, 80))) return { ok: true, duplicate: true, clan: store.publicClan(clan, player.id) };
   const count = Math.max(1, Math.min(50, Math.floor(+b.count || 1)));
   const member = memberForAction(clan, player);
@@ -857,9 +879,9 @@ async function handle(req, res) {
       if (!r.opts.open && !store.isReady()) return send(res, 503, { ok: false, error: 'starting', retryAfter: 5 }, { 'Retry-After': '5' });
       let cached = null;
       const ctx = { req, res, u, m, key, json: (limit) => cached || (cached = readJson(req, limit || 64 * 1024)), raw: (limit) => readRaw(req, limit || 16 * 1024) };
-      const gated=/^\/(clans|boss|players|rating|auth)(\/|$)/.test(pathname);
+      const gated=/^\/(clans|boss|players|rating|auth|economy)(\/|$)/.test(pathname);
       // Read request before acquiring the shared clan lock.
-      if(gated&&req.method==='POST') await ctx.json();
+      if(gated&&req.method==='POST') await ctx.json(pathname==='/economy/action'?512*1024:undefined);
       return send(res,200,await (gated?serializedClan(()=>r.fn(ctx)):r.fn(ctx)));
     }
     throw httpError(404, 'not_found');
