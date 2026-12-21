@@ -4,7 +4,7 @@ const crypto = require('crypto');
 const clone = x => JSON.parse(JSON.stringify(x));
 const int = (x,lo,hi) => Number.isSafeInteger(x) && x>=lo && x<=hi;
 function assert(ok, code='invalid_hero_save') { if (!ok) {const e=Error(code); e.status=400;e.code=code;throw e;} }
-function newSession(save, clan, playerId, id, now=Date.now()) {
+function newSession(save, clan, playerId, id, now=Date.now(), protocol=MB.CLAN_PROTOCOL) {
   const team=save.team?.slice(0,3);
   assert(Array.isArray(team)&&team.length>=1&&new Set(team).size===team.length);
   assert(Array.isArray(save.unlocked)&&Array.isArray(save.bag)&&save.bosses?.[4], 'clan_locked');
@@ -26,7 +26,7 @@ function newSession(save, clan, playerId, id, now=Date.now()) {
   const info=MB.clanBossInfo(clan), seed=crypto.randomBytes(4).readUInt32LE();
   const b=MB.createBattle(clean,team,[{type:info.art,lvl:info.lvl,displayLvl:info.displayLvl,boss:true,clanBoss:true,hpMax:info.maxHp,hpCur:clan.bossHp}],MB.clanSeedRng(seed));
   const units=clone(b.units).map(u=>{delete u.def0;delete u.skills;assert(Object.values(u).filter(v=>typeof v==='number').every(Number.isFinite));return u;});
-  return {id,playerId,clanId:clan.id,week:clan.bossWeek,seed,units,protocol:MB.CLAN_PROTOCOL,startedAt:now,expiresAt:now+24*3600000,team};
+  return {id,playerId,clanId:clan.id,week:clan.bossWeek,seed,units,protocol,pet:protocol===4?MB.petSnapshot(clean):null,startedAt:now,expiresAt:now+24*3600000,team};
 }
 function keys(save, week) {
   const k=save.ckeys||{};

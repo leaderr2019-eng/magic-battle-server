@@ -15,6 +15,16 @@ function start(port, expectedKey) {
       const go = () => {
         if ((req.headers.apikey || '') !== expectedKey || req.headers.authorization !== 'Bearer ' + expectedKey) { ctl.authFailures++; return reply(401, { message: 'Invalid API key' }); }
         if (ctl.failNext > 0) { ctl.failNext--; return reply(500, { message: 'simulated failure' }); }
+        if(u.pathname==='/rest/v1/rpc/mb_pet_commit'&&req.method==='POST'){
+          const a=JSON.parse(Buffer.concat(chunks).toString()),sv=tables.saves?.[a.p_player],receipts=tables.pet_receipts||={};
+          if(!sv||sv.rev!==a.p_rev)return reply(409,{message:'stale save revision'});
+          if(receipts[a.p_id])return reply(409,{message:'duplicate pet receipt'});
+          if((a.p_data._petRev||0)!==(sv.data._petRev||0)+1)return reply(400,{message:'invalid pet revision'});
+          receipts[a.p_id]={id:a.p_id,data:a.p_receipt};
+          Object.assign(sv,{data:a.p_data,rev:sv.rev+1,updated_at:new Date().toISOString()});
+          if(ctl.dropPetResponse){ctl.dropPetResponse=false;res.destroy();return;}
+          return reply(200,{rev:sv.rev,score:sv.score});
+        }
         if (u.pathname==='/rest/v1/rpc/mb_boss_commit' && req.method==='POST') {
           const a=JSON.parse(Buffer.concat(chunks).toString()), sv=tables.saves?.[a.p_player];
           if(!sv||sv.rev!==a.p_rev)return reply(409,{message:'stale save revision'});

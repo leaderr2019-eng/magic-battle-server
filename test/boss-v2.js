@@ -19,7 +19,7 @@ function actions(session){const b=MB.clanSessionBattle(session),a=[];while(!b.re
  assert.equal((await call('POST','/boss/key',payload(id,{protocol:2}))).error,'update_required');
  const begin=await call('POST',endpoint+'/battle-start',payload(id));
  assert.equal(begin.status,200,JSON.stringify(begin));assert.equal(begin.save.data.ckeys.free,1);id=begin.session.id;
- assert.equal(begin.session.protocol,3);assert.equal(begin.session.units.at(-1).atk,250);
+ assert.equal(begin.session.protocol,4);assert.equal(begin.session.units.at(-1).atk,250);
  assert.equal((await call('POST',endpoint+'/battle-start',payload(crypto.randomUUID(),{protocol:2}))).error,'update_required');
  assert.equal((await call('POST',endpoint+'/battle',payload(id,{protocol:2,actions:[],fled:true}))).error,'update_required');
  const resume=await call('POST',endpoint+'/battle-start',payload(crypto.randomUUID()));assert.equal(resume.session.id,id);assert.equal(resume.save.data.ckeys.free,1);

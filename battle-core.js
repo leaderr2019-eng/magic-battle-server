@@ -410,8 +410,8 @@
     b.units = b.units.filter(u => u.side === 'hero');
     const en = MB.eventWave(run.wave, run.delta), order = en.length === 3 && en[0].boss ? [1, 0, 2] : [0, 1, 2];
     en.forEach((e, i) => b.units.push(mkEnemyUnit(e, order[i], 'e' + i)));
-    b.units.forEach(u => { if (u.side !== 'hero' || !u.alive) return; u.hp = Math.min(u.maxHp, u.hp + Math.round(u.maxHp * MB.EVENT.healBetween)); u.st = {}; u.shield = 0; u.shieldDur = 0; });
-    b.queue = []; b.result = null;
+    b.units.forEach(u => { if (u.side !== 'hero' || !u.alive) return; u.hp = Math.min(u.maxHp, u.hp + Math.round(u.maxHp * MB.EVENT.healBetween)); u.st = {}; u.shield = 0; u.shieldDur = 0; delete u.petShield; });
+    b.petRoundDone=b.round; b.queue = []; b.result = null;
   };
   // павшая тройка заменяется запасной (враги и их здоровье остаются); false — запаса нет
   MB.eventSwapTrio = function (save, b, run) {
@@ -419,7 +419,7 @@
     run.trio++;
     b.units = b.units.filter(u => u.side === 'enemy');
     MB.eventTrio(run).forEach((k, i) => b.units.push(mkHeroUnit(run.sv || save, k, i, 'h' + i)));
-    b.queue = []; b.result = null;
+    b.petRoundDone=b.round; b.queue = []; b.result = null;
     return true;
   };
   // Состояние события в сохранении + ежедневные попытки (1 бесплатная и докупленные)
@@ -595,6 +595,30 @@
       save.bag.push(it); return it;
     });
   };
+  // Elemental companions: pure definitions shared by web, Android and boss replay.
+  MB.PETS = Object.freeze({
+    leaf: Object.freeze({name:'Листвик',en:'Leaflet',role:'heal',color:'#a7ed62',price:300,skills:['Исцеляющая искра','Дыхание природы'],skillsEn:['Healing Spark','Breath of Nature'],base:[20,12],growth:[5,3]}),
+    fire: Object.freeze({name:'Искрик',en:'Ember',role:'hit',color:'#ff9d39',price:300,skills:['Огненная искра','Огненная волна'],skillsEn:['Fire Spark','Flame Wave'],base:[25,15],growth:[6,4]}),
+    water: Object.freeze({name:'Акварис',en:'Aquaris',role:'shield',color:'#70d7ff',price:300,skills:['Магический барьер','Купол стихий'],skillsEn:['Magic Barrier','Elemental Dome'],base:[25,15],growth:[6,4]})
+  });
+  MB.PET_MAX_LEVEL=60; MB.PET_AD_REWARD=10; MB.PET_AD_LIMIT=5;
+  MB.PET_PACKS=Object.freeze([{energy:100,gems:20},{energy:500,gems:90},{energy:1500,gems:240},{energy:5000,gems:750}].map(Object.freeze));
+  MB.petCost = function(level) { // cost of reaching target level
+    if(!Number.isInteger(level)||level<2||level>60)return 0;
+    if(level<=10)return (level-1)*10;
+    if(level<=30)return 110+(level-11)*20;
+    if(level<=50)return 510+(level-31)*30;
+    return 1130+(level-51)*30;
+  };
+  MB.petValue=(key,level,mass=false)=>Object.hasOwn(MB.PETS,key)&&Number.isInteger(level)&&level>=1&&level<=60?MB.PETS[key].base[+mass]+MB.PETS[key].growth[+mass]*(level-1):0;
+  MB.petState = function(save) {
+    const p=save && save._pets, levels={};
+    for(const k of Object.keys(MB.PETS)) { const l=p?.levels?.[k]; if(Number.isInteger(l)&&l>=1&&l<=60)levels[k]=l; }
+    return {levels,active:Object.hasOwn(levels,p?.active)?p.active:null,energy:Number.isSafeInteger(p?.energy)&&p.energy>=0?p.energy:0,
+      day:typeof p?.day==='string'?p.day:'',ads:Number.isInteger(p?.ads)&&p.ads>=0&&p.ads<=5?p.ads:0};
+  };
+  MB.petSnapshot = function(save) {const p=MB.petState(save);return p.active?{key:p.active,level:p.levels[p.active]}:null;};
+  MB.validPetSnapshot=p=>!!(p&&Object.hasOwn(MB.PETS,p.key)&&Number.isInteger(p.level)&&p.level>=1&&p.level<=60);
   MB.newSave = function () {
     const s = { v: 1, name: '', avatar: '', sparks: 0, ore: 0, ccoin: 0, heroes: {}, unlocked: ['viking', 'knight'], bag: [], nextId: 1,
       progress: {}, bosses: {}, lair: { date: '', used: {}, diff: {} }, daily: { week: '', claimed: [] },
@@ -712,7 +736,7 @@
   MB.CLAN_ROUND_LIMIT = 100;
   MB.clanRageMultiplier = round => [1, 1.25, 1.5, 2, 3][Math.min(4, Math.max(0, Math.floor((round - 1) / 20)))];
   MB.createBattle = function (save, team, enemies, rng) {
-    const b = { units: [], round: 0, clanBoss: enemies.some(e => e.clanBoss === true), clanProtocol: MB.CLAN_PROTOCOL, queue: [], rng: rng || Math.random, result: null };
+    const b = { units: [], round: 0, clanBoss: enemies.some(e => e.clanBoss === true), clanProtocol: MB.CLAN_PROTOCOL, queue: [], rng: rng || Math.random, result: null, pet: MB.petSnapshot(save), petTurns:0, petRoundDone:0 };
     team.forEach((k, i) => b.units.push(mkHeroUnit(save, k, i, 'h' + i)));
     // босс встаёт в середину, чтобы не закрывать слуг
     const order = enemies.length === 3 && enemies[0].boss ? [1, 0, 2] : [0, 1, 2];
@@ -720,7 +744,7 @@
     return b;
   };
   // Versioned deterministic clan fight; server stores initial units and seed.
-  MB.CLAN_PROTOCOL = 3;
+  MB.CLAN_PROTOCOL = 4;
   MB.clanSeedRng = function (seed) {
     let a = seed >>> 0;
     return function () { a = (a + 0x6D2B79F5) >>> 0; let x = Math.imul(a ^ (a >>> 15), a | 1); x ^= x + Math.imul(x ^ (x >>> 7), x | 61); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
@@ -732,12 +756,12 @@
       if (u.side === 'hero') u.skills = u.def0.skills;
     });
     // Сессии, начатые на версии 1.5.3, должны воспроизводиться по старым правилам.
-    return {units, round: 0, clanBoss: true, clanProtocol: session.protocol, queue: [], rng: MB.clanSeedRng(session.seed), result: null};
+    return {units, round: 0, clanBoss: true, clanProtocol: session.protocol, queue: [], rng: MB.clanSeedRng(session.seed), result: null, pet: session.protocol===4&&MB.validPetSnapshot(session.pet)?{...session.pet}:null, petTurns:0, petRoundDone:0};
   };
   MB.clanReplay = function (session, actions, fled) {
     if (!Array.isArray(actions) || actions.length > 300 || typeof fled !== 'boolean') throw Error('bad_actions');
     const b = MB.clanSessionBattle(session); let i = 0, guard = 0;
-    while (!b.result && guard++ < 500) {
+    while (!b.result && guard++ < 1000) {
       const t = MB.nextTurn(b); if (!t) break; if (t.skip) continue;
       if (t.unit.side !== 'hero') { MB.enemyAct(b, t.unit); continue; }
       if (i === actions.length && fled) break;
@@ -747,7 +771,7 @@
       if (id != null && (!target || !target.alive || (sk.target === 'enemy' && target.side !== 'enemy') || (sk.target === 'ally' && target.side !== 'hero'))) throw Error('illegal_target');
       MB.act(b, u, a[1], id);
     }
-    if (i !== actions.length || (!fled && !b.result) || guard >= 500) throw Error('incomplete_or_extra_actions');
+    if (i !== actions.length || (!fled && !b.result) || guard >= 1000) throw Error('incomplete_or_extra_actions');
     const boss = MB.unit(b, 'e0');
     return {dealt: fled ? 0 : Math.max(0, session.units.find(u => u.id === 'e0').hp - boss.hp), rounds:b.round, result:fled?'fled':b.result,
       heroes:b.units.filter(u=>u.side==='hero').map(u=>({key:u.key,turns:u.turns,atk:u.atk,maxHp:u.maxHp,hp:u.hp}))};
@@ -756,7 +780,7 @@
   MB.unit = U;
   function alive(b, side) { return b.units.filter(u => u.alive && u.side === side); }
   MB.alive = alive;
-  function snap(u) { return { hp: u.hp, shield: u.shield, alive: u.alive, st: Object.keys(u.st).filter(k => u.st[k].dur > 0 || k === 'enrage' || k === 'rage' || k === 'freeze' || k === 'stun') }; }
+  function snap(u) { return { hp: u.hp, shield: Math.max(u.shield||0,u.petShield||0), alive: u.alive, st: Object.keys(u.st).filter(k => u.st[k].dur > 0 || k === 'enrage' || k === 'rage' || k === 'freeze' || k === 'stun') }; }
   function checkEnd(b) {
     if (!alive(b, 'enemy').length) b.result = 'win'; else if (!alive(b, 'hero').length) b.result = 'lose';
     return b.result;
@@ -776,10 +800,15 @@
   MB.peekQueue = function (b) { return b.queue.filter(id => U(b, id).alive); };
 
   function dealDamage(b, t, dmg) {
-    let absorbed = 0;
-    if (t.shield > 0) { absorbed = Math.min(t.shield, dmg); t.shield -= absorbed; dmg -= absorbed; if (t.shield <= 0) t.shieldDur = 0; }
+    // Pet and hero shields overlap, never add up; absorption reduces both pools.
+    const absorbed=Math.min(Math.max(t.shield||0,t.petShield||0),dmg);
+    if(absorbed) {
+      t.shield=Math.max(0,(t.shield||0)-absorbed);
+      if(t.petShield)t.petShield=Math.max(0,t.petShield-absorbed);
+      dmg-=absorbed;if(!t.shield)t.shieldDur=0;
+    }
     t.hp = Math.max(0, t.hp - dmg);
-    if (t.hp <= 0) { t.alive = false; t.st = {}; t.shield = 0; }
+    if (t.hp <= 0) { t.alive = false; t.st = {}; t.shield = 0; delete t.petShield; }
     else if (t.def0.mech === 'enrage' && !t.st.enrage && t.hp < t.maxHp / 2) t.st.enrage = { dur: 99 };
     if (t.alive && t.rageCap && !t.rageUsed && !t.st.rage && t.hp <= t.maxHp * MB.EVENT.rageHp) t.st.rage = { dur: 99 };
     return absorbed;
@@ -804,7 +833,7 @@
     if (b.rng() * 100 < dch) { r.dodge = true; r.snap = snap(t); return r; }
     const crit = o.alwaysCrit || a.nextCrit || b.rng() * 100 < a.crit; if (a.nextCrit) a.nextCrit = false;
     const lich = b.clanBoss && a.side === 'enemy' && a.key === 'andoor';
-    const newLich = lich && b.clanProtocol === 3;
+    const newLich = lich && b.clanProtocol >= 3;
     const raw = a.atk * mult * (o.special ? a.specPow : 1) * (newLich ? MB.clanRageMultiplier(b.round) : 1);
     // Ярость усиливает удар ДО вычитания брони, а не умножает уже сведённый к единице урон.
     // Высокая броня по-прежнему даёт пользу. Минимум — 25% базового удара ДО уклонения/блока.
@@ -827,12 +856,42 @@
     return r;
   }
 
-  // Начало хода: возвращает {unit, events, skip}. Если бой кончился — b.result.
+  // No RNG or user action for pets. Full rounds only; a mass ability replaces the basic ability.
+  function petTurn(b) {
+    if(!MB.validPetSnapshot(b.pet)||b.result||!b.round||b.petRoundDone===b.round)return null;
+    b.petRoundDone=b.round;
+    if(!alive(b,'hero').length||!alive(b,'enemy').length)return null;
+    const def=MB.PETS[b.pet.key], mass=(++b.petTurns%3===0), amount=MB.petValue(b.pet.key,b.pet.level,mass);
+    const results=[];
+    // Expire the previous pet barrier before applying a fresh barrier (not the ordinary hero shield).
+    for(const u of b.units)if(u.petShield){u.petShield=0;results.push({id:u.id,kind:'expire',snap:snap(u)});}
+    const side=def.role==='hit'?'enemy':'hero';
+    const options=alive(b,side).sort((a,c)=>a.hp/a.maxHp-c.hp/c.maxHp||a.slot-c.slot);
+    const eligible=def.role==='heal'?options.filter(u=>!u.st.noheal&&u.hp<u.maxHp):options;
+    const targets=mass?eligible:eligible.slice(0,1);
+    for(const t of targets){
+      let n=amount;
+      if(def.role==='heal'){n=Math.min(n,t.maxHp-t.hp);t.hp+=n;}
+      else if(def.role==='shield'){t.petShield=n;}
+      else {
+        n=Math.max(1,Math.round(n-Math.max(0,t.def||0)*0.25));
+        const hp=t.hp,absorbed=dealDamage(b,t,n);
+        results.push({id:t.id,kind:'hit',amt:hp-t.hp,absorbed,snap:snap(t)});continue;
+      }
+      results.push({id:t.id,kind:def.role,amt:n,snap:snap(t)});
+    }
+    checkEnd(b);
+    return {t:'pet',key:b.pet.key,level:b.pet.level,mass,results};
+  }
+  // Начало хода: возвращает {unit, events, skip}; питомец является отдельным авто-событием.
+
   MB.nextTurn = function (b) {
     if (b.result) return null;
     let u = null;
     while (!u) {
       if (!b.queue.length) {
+        const pet=petTurn(b);
+        if(pet)return {unit:null,events:[pet],skip:true,pet:true};
         if (b.clanBoss && b.round >= MB.CLAN_ROUND_LIMIT) { b.result = 'limit'; return null; }
         buildQueue(b);
       }
@@ -909,7 +968,7 @@
     const ev = { t: 'cast', id: u.id, skill: { name: 'Атака', pose: 'attack', proj: d.proj2 && d.attackArt && u.turns % d.attackArt.length === 1 ? d.proj2 : d.proj, melee: d.melee }, targets: [], results: res };
     const pick = () => heroes[Math.floor(b.rng() * heroes.length)];
     const sk = d.skill;
-    if (b.clanBoss && b.clanProtocol === 3 && u.key === 'andoor') {
+    if (b.clanBoss && b.clanProtocol >= 3 && u.key === 'andoor') {
       const cfg = MB.CLAN_LICH, vortex = u.turns % cfg.vortexEvery === 0;
       const targets = vortex ? heroes.slice() : [pick()];
       ev.skill = { name: vortex ? 'Вихрь душ' : 'Шар тлена', pose: 'attack', proj: vortex ? d.proj2 : d.proj, big: vortex, special: true };

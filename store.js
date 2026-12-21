@@ -572,6 +572,11 @@ async function putSaveLocked(playerId, key, body) {
         data._yooHeroes=old.data._yooHeroes;
       }
     }
+    // Pet ownership, level, energy and pending ad are server-only. Preserve them even for old clients.
+    if(old?.data?._petRev != null) {
+      if(Number(body.baseRev)!==meta.rev || Number(data._petRev)!==Number(old.data._petRev))throw httpError(409,'stale',{rev:meta.rev});
+      data._petRev=old.data._petRev;data._pets=old.data._pets;
+    }else{delete data._petRev;delete data._pets;}
     if (old?.data?._bossRev != null) {
       if (Number(body.baseRev)!==meta.rev || Number(data._bossRev)!==Number(old.data._bossRev)) throw httpError(409,'stale',{rev:meta.rev});
       data._bossRev=old.data._bossRev; data.ckeys=old.data.ckeys;
@@ -585,7 +590,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     
   }
-  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; }
+  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; delete data._petRev; delete data._pets; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
   if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
@@ -600,6 +605,14 @@ async function putSaveLocked(playerId, key, body) {
 }
 
 
+async function commitPet(args) {
+  if(!sb.enabled)throw httpError(503,'pet_storage_unavailable');
+  try {
+    const r=await sb.rpc('mb_pet_commit',args),meta=saveMeta.get(args.p_player);
+    if(meta)Object.assign(meta,{rev:r.rev,score:r.score,updatedAt:Date.now()});
+    return r;
+  }catch(e){if(/stale save revision|duplicate pet receipt/.test(e.message))throw httpError(409,'stale');throw httpError(503,'pet_storage_unavailable');}
+}
 async function commitBoss(args) {
   assertNotBanned(args.p_player);
   if (!sb.enabled) throw httpError(503,'boss_storage_unavailable');
@@ -762,7 +775,7 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, commitBoss, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
+  getSave, putSave, commitBoss, commitPet, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
 
 
