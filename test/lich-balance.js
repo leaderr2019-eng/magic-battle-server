@@ -7,7 +7,7 @@ const boss=b=>MB.unit(b,'e0');
 const heroes=b=>MB.alive(b,'hero');
 function durable(b){for(const h of heroes(b)){h.hp=h.maxHp=100000;h.dodge=h.block=h.ctrl=0;h.def=500;}}
 function hit(round,def,clanBoss=true){const b=mk({clanBoss});durable(b);for(const h of heroes(b))h.def=def;b.round=round;boss(b).turns=1;return MB.enemyAct(b,boss(b)).results[0].dmg;}
-assert.equal(MB.CLAN_PROTOCOL,4);
+assert.equal(MB.CLAN_PROTOCOL,5);
 assert.equal(boss(mk()).atk,250);assert.equal(boss(mk()).pierce,40);
 assert.equal(boss(mk({clanBoss:false})).atk,47);
 assert.equal(hit(1,0),250);assert.equal(hit(61,0),500);assert.equal(hit(81,0),750);
