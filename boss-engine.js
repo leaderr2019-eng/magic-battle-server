@@ -26,7 +26,7 @@ function newSession(save, clan, playerId, id, now=Date.now(), protocol=MB.CLAN_P
   const info=MB.clanBossInfo(clan), seed=crypto.randomBytes(4).readUInt32LE();
   const b=MB.createBattle(clean,team,[{type:info.art,lvl:info.lvl,displayLvl:info.displayLvl,boss:true,clanBoss:true,hpMax:info.maxHp,hpCur:clan.bossHp}],MB.clanSeedRng(seed));
   const units=clone(b.units).map(u=>{delete u.def0;delete u.skills;assert(Object.values(u).filter(v=>typeof v==='number').every(Number.isFinite));return u;});
-  return {id,playerId,clanId:clan.id,week:clan.bossWeek,seed,units,protocol,pet:protocol===4?MB.petSnapshot(clean):null,startedAt:now,expiresAt:now+24*3600000,team};
+  return {id,playerId,clanId:clan.id,week:clan.bossWeek,seed,units,protocol,pet:protocol>=4?MB.petSnapshot(clean):null,startedAt:now,expiresAt:now+24*3600000,team};
 }
 function keys(save, week) {
   const k=save.ckeys||{};
