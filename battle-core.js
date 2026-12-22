@@ -74,9 +74,13 @@
   ];
   MB.newTree = function () { return { atk: [0, 0, 0], def: [0, 0, 0], mas: [0, 0, 0] }; };
   MB.MAX_LEVEL = 999;
+  // Горение: первый тик 130/170/200% от обычного тика яда.
+  // Последующие тики затухают в той же пропорции, что 130→80→40%.
+  MB.BURN = Object.freeze({duration:3, strength:Object.freeze([1.3,1.7,2.0]), decay:Object.freeze([1,0.8/1.3,0.4/1.3])});
   MB.STATUS = {
     poisonImmune: { name: 'Иммунитет к яду', color: '#b8f5a1', ch: 'И' },
     poison: { name: 'Яд', color: '#5fd35f', ch: 'Я' },
+    burn: { name: 'Горение', color: '#ff8b38', ch: 'О' },
     freeze: { name: 'Заморозка', color: '#7fd6ff', ch: 'Л' },
     curse: { name: 'Проклятие', color: '#b06cff', ch: 'П' },
     warcry: { name: 'Боевой клич', color: '#ff9d3c', ch: 'К' },
@@ -145,9 +149,9 @@
       look: { skin: '#f6d2b0', hair: '#e2512b', armor: '#3f7a3a', trim: '#f2c14e', scarf: '#e2512b', boots: '#6b3d1f', weapon: 'bow', ears: 'elf', tail: 1 },
       hp: 90, atk: 16, def: 5, spd: 13, crit: 15, dodge: 10, base: { pierce: 10 },
       skills: [
-        { name: 'Огненная стрела', target: 'enemy', mult: 1.0, pose: 'throw', proj: 'arrow', desc: 'Обычная атака по одной цели.' },
+        { name: 'Огненная стрела', target: 'enemy', mult: 1.0, pose: 'throw', proj: 'arrow', reinforceBurn: true, desc: '100% Атаки. Если цель горит, добавляет слой горения (до 3) и обновляет его на 3 хода.' },
         { name: 'Град стрел', target: 'all', mult: 0.7, pose: 'special', proj: 'arrow', cd: 3, special: true, desc: '70% Атаки по всем врагам.' },
-        { name: 'Поджог', target: 'enemy', mult: 1.1, status: { type: 'poison', dur: 3 }, pose: 'special', proj: 'arrow', big: true, cd: 4, special: true, desc: '110% Атаки и горение на 3 хода.' }
+        { name: 'Поджог', target: 'enemy', mult: 1.1, status: { type: 'burn', dur: 3 }, pose: 'special', proj: 'arrow', big: true, cd: 4, special: true, desc: '110% Атаки и горение на 3 хода. Урон: 130%, 80%, 40% от тика яда. До 3 слоёв: 130/170/200% в начале, затем затухание. Огненная стрела усиливает и обновляет эффект.' }
       ]
     },
     boar: {
@@ -744,7 +748,7 @@
     return b;
   };
   // Versioned deterministic clan fight; server stores initial units and seed.
-  MB.CLAN_PROTOCOL = 4;
+  MB.CLAN_PROTOCOL = 5;
   MB.clanSeedRng = function (seed) {
     let a = seed >>> 0;
     return function () { a = (a + 0x6D2B79F5) >>> 0; let x = Math.imul(a ^ (a >>> 15), a | 1); x ^= x + Math.imul(x ^ (x >>> 7), x | 61); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
@@ -753,10 +757,19 @@
     const units = JSON.parse(JSON.stringify(session.units));
     units.forEach(u => {
       u.def0 = u.side === 'hero' ? MB.HEROES[u.key] : (MB.BOSSES[u.key] || MB.ENEMIES[u.key]);
-      if (u.side === 'hero') u.skills = u.def0.skills;
+      if (u.side === 'hero') {
+        u.skills = u.def0.skills;
+        if (u.key === 'archer' && session.protocol < 5) {
+          u.skills = u.def0.skills.map(sk => ({...sk}));
+          delete u.skills[0].reinforceBurn;
+          u.skills[0].desc = 'Обычная атака по одной цели.';
+          u.skills[2].status = {type:'poison',dur:3};
+          u.skills[2].desc = '110% Атаки и горение на 3 хода.';
+        }
+      }
     });
     // Сессии, начатые на версии 1.5.3, должны воспроизводиться по старым правилам.
-    return {units, round: 0, clanBoss: true, clanProtocol: session.protocol, queue: [], rng: MB.clanSeedRng(session.seed), result: null, pet: session.protocol===4&&MB.validPetSnapshot(session.pet)?{...session.pet}:null, petTurns:0, petRoundDone:0};
+    return {units, round: 0, clanBoss: true, clanProtocol: session.protocol, queue: [], rng: MB.clanSeedRng(session.seed), result: null, pet: session.protocol>=4&&MB.validPetSnapshot(session.pet)?{...session.pet}:null, petTurns:0, petRoundDone:0};
   };
   MB.clanReplay = function (session, actions, fled) {
     if (!Array.isArray(actions) || actions.length > 300 || typeof fled !== 'boolean') throw Error('bad_actions');
@@ -780,7 +793,11 @@
   MB.unit = U;
   function alive(b, side) { return b.units.filter(u => u.alive && u.side === side); }
   MB.alive = alive;
-  function snap(u) { return { hp: u.hp, shield: Math.max(u.shield||0,u.petShield||0), alive: u.alive, st: Object.keys(u.st).filter(k => u.st[k].dur > 0 || k === 'enrage' || k === 'rage' || k === 'freeze' || k === 'stun') }; }
+  function snap(u) {
+    const out = { hp: u.hp, shield: Math.max(u.shield||0,u.petShield||0), alive: u.alive, st: Object.keys(u.st).filter(k => u.st[k].dur > 0 || k === 'enrage' || k === 'rage' || k === 'freeze' || k === 'stun') };
+    if (u.st.burn?.dur > 0) out.burn = {stacks:u.st.burn.stacks,dur:u.st.burn.dur};
+    return out;
+  }
   function checkEnd(b) {
     if (!alive(b, 'enemy').length) b.result = 'win'; else if (!alive(b, 'hero').length) b.result = 'lose';
     return b.result;
@@ -813,6 +830,16 @@
     if (t.alive && t.rageCap && !t.rageUsed && !t.st.rage && t.hp <= t.maxHp * MB.EVENT.rageHp) t.st.rage = { dur: 99 };
     return absorbed;
   }
+  function poisonParameters(t, src) {
+    return {
+      pct: Math.min((t.boss ? 0.03 : 0.08) * (src ? src.supPow : 1), t.boss ? 0.05 : 0.12),
+      cap: src && src.side === 'hero' ? Math.max(1, Math.round(src.atk * 10)) : 0
+    };
+  }
+  function periodBase(t, st) {
+    const raw = Math.max(1, Math.round(t.maxHp * st.pct));
+    return st.cap > 0 ? Math.min(raw, st.cap) : raw;
+  }
   function applyStatus(b, t, type, dur, src) {
     if (!t.alive) return false;
     if (type === 'freeze' || type === 'stun') { if (t.freezeImmune > 0 || t.st.freeze || t.st.stun) return false; if (b.rng() * 100 < t.ctrl) return false; }
@@ -820,9 +847,11 @@
     // а для яда от героев тик не может превышать 10× атаки наложившего (защита от миллионных тиков по клановому боссу)
     if (type === 'poison') {
       if (t.st.poisonImmune && t.st.poisonImmune.dur > 0) return false;
-      const pct = Math.min((t.boss ? 0.03 : 0.08) * (src ? src.supPow : 1), t.boss ? 0.05 : 0.12);
-      const cap = src && src.side === 'hero' ? Math.max(1, Math.round(src.atk * 10)) : 0;
-      t.st.poison = { dur: dur, pct: pct, cap: cap };
+      t.st.poison = { dur: dur, ...poisonParameters(t, src) };
+    } else if (type === 'burn') {
+      // Не зависит от иммунитета к яду. Все слои обновляются вместе.
+      const stacks = Math.min(3, (t.st.burn?.dur > 0 ? t.st.burn.stacks : 0) + 1);
+      t.st.burn = {dur:MB.BURN.duration, stacks, ...poisonParameters(t, src)};
     } else t.st[type] = { dur: dur, pct: 0 };
     return true;
   }
@@ -904,11 +933,19 @@
     for (const k in u.st) if (k !== 'enrage' && k !== 'rage' && k !== 'freeze' && k !== 'stun' && u.st[k].dur <= 0) delete u.st[k];
     if (u.shield > 0 && u.shieldDur <= 0) u.shield = 0;
     if (u.st.poison) {
-      const raw = Math.max(1, Math.round(u.maxHp * u.st.poison.pct));
-      const d = u.st.poison.cap > 0 ? Math.min(raw, u.st.poison.cap) : raw;
+      const d = periodBase(u, u.st.poison);
       dealDamage(b, u, d);
       ev.push({ t: 'tick', id: u.id, dmg: d, dead: !u.alive, snap: snap(u) });
       if (!u.alive) { checkEnd(b); return { unit: u, events: ev, skip: true, died: true }; }
+    }
+    if (u.st.burn) {
+      const burn = u.st.burn, stage = MB.BURN.duration - burn.dur;
+      const dmg = Math.max(1, Math.round(periodBase(u, burn) * MB.BURN.strength[burn.stacks - 1] * MB.BURN.decay[stage]));
+      const absorbed = dealDamage(b, u, dmg);
+      // Истечение после третьего тика сразу видно в интерфейсе; не зависит от пропуска хода.
+      if (u.alive && --burn.dur <= 0) delete u.st.burn;
+      ev.push({ t:'tick', effect:'burn', id:u.id, dmg, absorbed, stacks:burn.stacks, stage:stage+1, dead:!u.alive, snap:snap(u) });
+      if (!u.alive) { checkEnd(b); return {unit:u, events:ev, skip:true, died:true}; }
     }
     if (u.regen > 0 && u.hp < u.maxHp && !u.st.noheal) {
       const h = Math.min(u.maxHp - u.hp, Math.max(1, Math.round(u.maxHp * u.regen))); u.hp += h;
@@ -924,7 +961,7 @@
     return { unit: u, events: ev, skip: false };
   };
   function endTurn(b, u) {
-    for (const k in u.st) if (k !== 'enrage' && k !== 'rage' && k !== 'freeze' && k !== 'stun') { if (u.st[k].fresh) u.st[k].fresh = false; else u.st[k].dur--; }
+    for (const k in u.st) if (k !== 'burn' && k !== 'enrage' && k !== 'rage' && k !== 'freeze' && k !== 'stun') { if (u.st[k].fresh) u.st[k].fresh = false; else u.st[k].dur--; }
     for (let i = 0; i < 3; i++) if (u.cds[i] > 0) u.cds[i]--;
     if (u.shield > 0) u.shieldDur--;
     if (u.freezeImmune > 0) u.freezeImmune--;
@@ -943,7 +980,10 @@
     ev.targets = targets.map(t => t.id);
     ev.friendly = sk.target === 'ally' || sk.target === 'team' || sk.target === 'self';
     targets.forEach(t => {
-      if (sk.mult) res.push(strike(b, u, t, sk.mult, { special: sk.special, alwaysCrit: sk.alwaysCrit, status: sk.status }));
+      if (sk.mult) {
+        const status = sk.reinforceBurn && t.st.burn?.dur > 0 ? {type:'burn',dur:MB.BURN.duration} : sk.status;
+        res.push(strike(b, u, t, sk.mult, {special:sk.special, alwaysCrit:sk.alwaysCrit, status}));
+      }
       else if (sk.heal) { if (t.st.noheal) { res.push({ id: t.id, kind: 'heal', amt: 0, blocked: true, snap: snap(t) }); } else { const h = Math.min(t.maxHp - t.hp, Math.round(t.maxHp * sk.heal * u.supPow)); t.hp += h; res.push({ id: t.id, kind: 'heal', amt: h, snap: snap(t) }); } }
       else if (sk.shield) { const s = Math.round(t.maxHp * sk.shield * u.supPow); t.shield = Math.max(t.shield, s); t.shieldDur = 3; res.push({ id: t.id, kind: 'shield', amt: s, snap: snap(t) }); }
       else if (sk.status) {
