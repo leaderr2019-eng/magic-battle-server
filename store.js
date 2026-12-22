@@ -572,6 +572,11 @@ async function putSaveLocked(playerId, key, body) {
         data._yooHeroes=old.data._yooHeroes;
       }
     }
+    // Never allow a pre-forge snapshot to restore consumed equipment or gems.
+    if(old?.data?._forgeRev != null) {
+      if(Number(body.baseRev)!==meta.rev || Number(data._forgeRev)!==Number(old.data._forgeRev))throw httpError(409,'stale',{rev:meta.rev});
+      data._forgeRev=old.data._forgeRev;
+    }else delete data._forgeRev;
     // Pet ownership, level, energy and pending ad are server-only. Preserve them even for old clients.
     if(old?.data?._petRev != null) {
       if(Number(body.baseRev)!==meta.rev || Number(data._petRev)!==Number(old.data._petRev))throw httpError(409,'stale',{rev:meta.rev});
@@ -590,7 +595,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     
   }
-  if (!meta) { requireStrongAuth(playerId,key); delete data._bossRev; delete data._petRev; delete data._pets; }
+  if (!meta) { requireStrongAuth(playerId,key); delete data._forgeRev; delete data._bossRev; delete data._petRev; delete data._pets; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
   if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });
@@ -605,6 +610,15 @@ async function putSaveLocked(playerId, key, body) {
 }
 
 
+async function commitForge(args) {
+  assertNotBanned(args.p_player);
+  if(!sb.enabled)throw httpError(503,'forge_storage_unavailable');
+  try {
+    const r=await sb.rpc('mb_forge_commit',args),meta=saveMeta.get(args.p_player);
+    if(meta)Object.assign(meta,{rev:r.rev,score:r.score,updatedAt:Date.now()});
+    return r;
+  }catch(e){if(/stale save revision|duplicate forge receipt/.test(e.message))throw httpError(409,'stale');throw httpError(503,'forge_storage_unavailable');}
+}
 async function commitPet(args) {
   if(!sb.enabled)throw httpError(503,'pet_storage_unavailable');
   try {
@@ -775,7 +789,7 @@ module.exports = {
   upsertPlayer, getPlayer, getRating,
   getClan, nameTaken, createClan, addMember, removeMember, leaveOthers, deleteClan, roleOf, requireRole, tickWeek, addClanExp,
   publicClan, topClans, touchClan, touchPlayer, markTx, memberOf, clans, players,
-  getSave, putSave, commitBoss, commitPet, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
+  getSave, putSave, commitBoss, commitPet, commitForge, adminSnapshot, adminUnbind, backend, setKeyDeriver, forceBindKey
 };
 
 

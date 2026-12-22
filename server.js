@@ -182,7 +182,7 @@ function validClanName(raw) {
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.1', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -303,7 +303,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.7.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.7.1', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -689,6 +689,31 @@ route('POST', /^\/pets\/action$/, async c=>{
   const result=petEngine.apply(sv.data,b);
   const receipt={id:b.id,playerId:pid,ts:Date.now(),...result};
   await store.commitPet({p_player:pid,p_rev:sv.rev,p_data:sv.data,p_id:opId,p_receipt:receipt});
+  return {ok:true,receipt,save:await bossSave(pid,c.key),serverTime:Date.now()};
+});
+const forgeEngine=require('./forge-engine');
+route('POST', /^\/forge\/craft$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  if(/^ya_/i.test(pid))throw httpError(403,'forge_platform');
+  if(!eventDb.enabled)throw httpError(503,'forge_storage_unavailable');
+  if(typeof b.id!=='string'||!petEngine.UUID.test(b.id))throw httpError(400,'bad_operation');
+  if(!Array.isArray(b.items)||b.items.length!==5||new Set(b.items).size!==5||b.items.some(i=>!Number.isSafeInteger(i)||i<1))throw httpError(400,'forge_five');
+  const items=b.items.slice().sort((a,b)=>a-b),opId=pid+':'+b.id.toLowerCase();
+  const sv=await bossSave(pid,c.key);
+  const readReceipt=async()=>{
+    const r=(await eventDb.selectOne('forge_receipts',opId,'data'))?.data;
+    if(r&&(r.playerId!==pid||JSON.stringify(r.items)!==JSON.stringify(items)))throw httpError(409,'bad_operation');
+    return r;
+  };
+  let receipt=await readReceipt();
+  if(!receipt){
+    const made=forgeEngine.apply(sv.data,items);
+    antiCheat.inspect(made.data);
+    receipt={id:b.id.toLowerCase(),playerId:pid,items,cost:made.cost,item:made.item,ts:Date.now()};
+    try{await store.commitForge({p_player:pid,p_rev:sv.rev,p_data:made.data,p_id:opId,p_receipt:receipt});}
+    catch(e){const previous=await readReceipt();if(!previous)throw e;receipt=previous;}
+  }
   return {ok:true,receipt,save:await bossSave(pid,c.key),serverTime:Date.now()};
 });
 route('GET', /^\/pets\/([^/]+)$/,async c=>{
