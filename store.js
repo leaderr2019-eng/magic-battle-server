@@ -581,7 +581,8 @@ async function putSaveLocked(playerId, key, body) {
     if(old?.data?._petRev != null) {
       if(Number(body.baseRev)!==meta.rev || Number(data._petRev)!==Number(old.data._petRev))throw httpError(409,'stale',{rev:meta.rev});
       data._petRev=old.data._petRev;data._pets=old.data._pets;
-    }else{delete data._petRev;delete data._pets;}
+      if(old.data._expedition) data._expedition=old.data._expedition; else delete data._expedition;
+    }else{delete data._petRev;delete data._pets;delete data._expedition;}
     if (old?.data?._bossRev != null) {
       if (Number(body.baseRev)!==meta.rev || Number(data._bossRev)!==Number(old.data._bossRev)) throw httpError(409,'stale',{rev:meta.rev});
       data._bossRev=old.data._bossRev; data.ckeys=old.data.ckeys;
@@ -595,7 +596,7 @@ async function putSaveLocked(playerId, key, body) {
     }
     
   }
-  if (!meta) { requireStrongAuth(playerId,key); delete data._forgeRev; delete data._bossRev; delete data._petRev; delete data._pets; }
+  if (!meta) { requireStrongAuth(playerId,key); delete data._forgeRev; delete data._bossRev; delete data._petRev; delete data._pets; delete data._expedition; }
   if (!meta && /^ya_/i.test(playerId)) delete data._yaCreditRev;
   try { score = antiCheat.guard(data, previousData, players.get(playerId)?.createdAt); } catch(e) { console.warn('[anti-cheat]',playerId,e.code); throw e; }
   if (meta && score < meta.score && !body.force) throw httpError(409, 'stale', { score: meta.score, rev: meta.rev });

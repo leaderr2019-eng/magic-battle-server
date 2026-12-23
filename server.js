@@ -182,7 +182,7 @@ function validClanName(raw) {
 const routes = [];
 const route = (method, re, fn, opts) => routes.push({ method, re, fn, opts: opts || {} });
 
-route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.7.2', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
+route('GET', /^\/(?:health)?$/, async () => ({ ok: true, ready: store.isReady(), service: 'magic-battle-server', version: '2.8.0', time: Date.now(), ws: wsCount, db: store.stats() }), { open: true });
 
 /* --- игроки и рейтинг --- */
 async function upsertHandler(c) {
@@ -303,7 +303,7 @@ route('GET', /^\/admin\/stats$/, async c => {
   sessions.sort((a, b) => a - b);
   const now = Date.now();
   return Object.assign({ ok: true }, snap, {
-    server: { version: '2.7.2', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
+    server: { version: '2.8.0', uptimeSec: Math.round(process.uptime()), ws: wsCount, now, db: store.stats() },
     events: {
       total: analyticsLog.length, last24h: analyticsLog.filter(e => now - e.ts < 86400000).length,
       uniquePlayers: new Set(analyticsLog.map(e => e.playerId)).size, byType,
@@ -689,6 +689,32 @@ route('POST', /^\/pets\/action$/, async c=>{
   const result=petEngine.apply(sv.data,b);
   const receipt={id:b.id,playerId:pid,ts:Date.now(),...result};
   await store.commitPet({p_player:pid,p_rev:sv.rev,p_data:sv.data,p_id:opId,p_receipt:receipt});
+  return {ok:true,receipt,save:await bossSave(pid,c.key),serverTime:Date.now()};
+});
+const expeditionEngine=require('./expedition-engine');
+route('POST', /^\/expeditions\/action$/, async c=>{
+  const b=await c.json(),pid=playerOf(b).id;
+  store.requireStrongAuth(pid,c.key);
+  if(/^ya_/i.test(pid))throw httpError(403,'expedition_platform');
+  if(!eventDb.enabled)throw httpError(503,'expedition_storage');
+  if(typeof b.id!=='string'||!petEngine.UUID.test(b.id))throw httpError(400,'bad_operation');
+  if(!['dispatch','claim'].includes(b.action))throw httpError(400,'bad_operation');
+  const payload=b.action==='dispatch'?{action:b.action,route:b.route,heroes:b.heroes}:{action:b.action,slot:b.slot,expeditionId:b.expeditionId};
+  const opId=pid+':exp:'+b.id.toLowerCase();
+  const readReceipt=async()=>{
+    const r=(await eventDb.selectOne('pet_receipts',opId,'data'))?.data;
+    if(r&&(r.playerId!==pid||JSON.stringify(r.payload)!==JSON.stringify(payload)))throw httpError(409,'bad_operation');
+    return r;
+  };
+  let receipt=await readReceipt();
+  if(!receipt){
+    const sv=await bossSave(pid,c.key);
+    const result=expeditionEngine.apply(sv.data,{...payload,id:b.id});
+    antiCheat.inspect(sv.data);
+    receipt={id:b.id,playerId:pid,action:'exp_'+b.action,payload,result,ts:Date.now()};
+    try{await store.commitPet({p_player:pid,p_rev:sv.rev,p_data:sv.data,p_id:opId,p_receipt:receipt});}
+    catch(e){const previous=await readReceipt();if(!previous)throw e;receipt=previous;}
+  }
   return {ok:true,receipt,save:await bossSave(pid,c.key),serverTime:Date.now()};
 });
 const forgeEngine=require('./forge-engine');

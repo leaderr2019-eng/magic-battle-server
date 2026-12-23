@@ -6,6 +6,8 @@ const int = (x,lo,hi) => Number.isSafeInteger(x) && x>=lo && x<=hi;
 function assert(ok, code='invalid_hero_save') { if (!ok) {const e=Error(code); e.status=400;e.code=code;throw e;} }
 function newSession(save, clan, playerId, id, now=Date.now(), protocol=MB.CLAN_PROTOCOL) {
   const team=save.team?.slice(0,3);
+  const busy=(save._expedition?.slots||[]).flatMap(x=>x?.heroes||[]);
+  assert(!team?.some(k=>busy.includes(k)),'hero_in_expedition');
   assert(Array.isArray(team)&&team.length>=1&&new Set(team).size===team.length);
   assert(Array.isArray(save.unlocked)&&Array.isArray(save.bag)&&save.bosses?.[4], 'clan_locked');
   const used=new Set();
