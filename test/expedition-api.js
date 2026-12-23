@@ -41,5 +41,37 @@ const b={playerId:pid,id:crypto.randomUUID(),action:'dispatch',route:'forest',he
  assert.equal(latest.data.sparks,old.data.sparks+success.receipt.result.amount);
  assert.equal(latest.data._expedition.slots[i],null);
  assert.equal((await op({...claim,id:success.receipt.id})).save.data.sparks,latest.data.sparks);
- console.log('PASS expedition API: auth, server-timed claim, forged save stripped, lost response/restart, stale writes, duplicate/concurrent rewards');
+ // Cancellation of a running expedition uses the very same atomic ledger.
+ const start2={...b,id:crypto.randomUUID()};
+ r=await op(start2);assert.equal(r.status,200,JSON.stringify(r));
+ const slot=r.receipt.result.slot,active=r.save.data._expedition.slots[slot];
+ assert.equal(active.extra,undefined);assert.equal(active.seed,undefined);
+ const cancel={playerId:pid,id:crypto.randomUUID(),action:'cancel',slot,expeditionId:active.id};
+ assert.equal((await op(cancel,'wrong-key-0000000000000')).status,403);
+ assert.equal((await op({...cancel,expeditionId:'wrong'})).status,400);
+ const preCancel=await read();
+ m.ctl.dropPetResponse=true;
+ let cancelled=await op(cancel);assert([200,503].includes(cancelled.status),JSON.stringify(cancelled));
+ await stop();await start();
+ cancelled=await op(cancel);assert.equal(cancelled.status,200,JSON.stringify(cancelled));
+ assert.equal(cancelled.receipt.result.cancelled,true);assert.equal(cancelled.save.data._expedition.slots[slot],null);
+ for(const key of ['sparks','ore','gems','bag','_pets','heroes'])assert.deepEqual(cancelled.save.data[key],preCancel.data[key],key);
+ assert.equal((await call('PUT','/saves/'+pid,{data:preCancel.data,baseRev:preCancel.rev})).status,409);
+ assert.equal((await op({...cancel,id:crypto.randomUUID(),action:'claim'})).status,400);
+ // Old receipt replay cannot clear a new expedition in the same slot.
+ const start3={...b,id:crypto.randomUUID()};
+ r=await op(start3);assert.equal(r.status,200,JSON.stringify(r));
+ assert.equal(r.receipt.result.slot,slot);
+ cancelled=await op(cancel);assert.equal(cancelled.status,200);
+ assert.equal(cancelled.save.data._expedition.slots[slot].id,start3.id);
+ assert.equal((await op({...cancel,id:crypto.randomUUID()})).status,400);
+ // Completed expedition: claim and cancel race, exactly one transaction may win.
+ m.tables.saves[pid].data._expedition.slots[slot].end=Date.now()-1;
+ const beforeRace=await read(),ready={playerId:pid,id:crypto.randomUUID(),action:'claim',slot,expeditionId:start3.id};
+ const race2=await Promise.all([op(ready),op({...ready,id:crypto.randomUUID(),action:'cancel'})]);
+ assert.equal(race2.filter(x=>x.status===200).length,1,JSON.stringify(race2));
+ const winner=race2.find(x=>x.status===200),afterRace=await read();
+ assert.equal(afterRace.data.sparks,beforeRace.data.sparks+(winner.receipt.result.amount||0));
+ assert.equal(afterRace.data._expedition.slots[slot],null);
+ console.log('PASS expedition API: auth, server timer, stale saves, lost response/restart, cancel replay, stale slot, no reward, concurrent cancel/claim');
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{await stop();m?.srv.close();});
