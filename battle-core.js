@@ -748,7 +748,7 @@
     return b;
   };
   // Versioned deterministic clan fight; server stores initial units and seed.
-  MB.CLAN_PROTOCOL = 5;
+  MB.CLAN_PROTOCOL = 6;
   MB.clanSeedRng = function (seed) {
     let a = seed >>> 0;
     return function () { a = (a + 0x6D2B79F5) >>> 0; let x = Math.imul(a ^ (a >>> 15), a | 1); x ^= x + Math.imul(x ^ (x >>> 7), x | 61); return ((x ^ (x >>> 14)) >>> 0) / 4294967296; };
@@ -859,7 +859,7 @@
     o = o || {};
     const r = { id: t.id, kind: 'hit' };
     const dch = (t.st.freeze || t.st.stun) ? 0 : t.dodge + (t.st.stance ? 50 : 0);
-    if (b.rng() * 100 < dch) { r.dodge = true; r.snap = snap(t); return r; }
+    if (b.rng() * 100 < dch && !((!b.clanBoss || b.clanProtocol >= 6) && a.key === 'ninja' && a.st.stance?.dur > 0)) { r.dodge = true; r.snap = snap(t); return r; }
     const crit = o.alwaysCrit || a.nextCrit || b.rng() * 100 < a.crit; if (a.nextCrit) a.nextCrit = false;
     const lich = b.clanBoss && a.side === 'enemy' && a.key === 'andoor';
     const newLich = lich && b.clanProtocol >= 3;
@@ -870,6 +870,7 @@
     dmg = Math.max(newLich ? raw * MB.CLAN_LICH.minDamagePct : 1, dmg) * (0.9 + b.rng() * 0.2);
     if (crit) dmg *= a.perks.critMult || 2;
     if (lich && !newLich) dmg *= MB.clanRageMultiplier(b.round);
+    if ((!b.clanBoss || b.clanProtocol >= 6) && a.key === 'ninja' && a.st.stance?.dur > 0) dmg *= 2;
     if (a.st.warcry) dmg *= 1.2;
     if (t.st.curse) dmg *= 1.25;
     if (t.def0.mech === 'stoneskin' && !t.st.freeze && !t.st.curse) dmg *= 0.7;
@@ -1006,7 +1007,8 @@
   MB.enemyAct = function (b, u) {
     const d = u.def0, heroes = alive(b, 'hero'), mates = alive(b, 'enemy'), res = [];
     const ev = { t: 'cast', id: u.id, skill: { name: 'Атака', pose: 'attack', proj: d.proj2 && d.attackArt && u.turns % d.attackArt.length === 1 ? d.proj2 : d.proj, melee: d.melee }, targets: [], results: res };
-    const pick = () => heroes[Math.floor(b.rng() * heroes.length)];
+    const visible = hs => hs.filter(t => !((!b.clanBoss || b.clanProtocol >= 6) && t.key === 'ninja' && t.st.stance?.dur > 0));
+    const pick = (hs = heroes) => { const v = visible(hs), pool = v.length ? v : hs; return pool[Math.floor(b.rng() * pool.length)]; };
     const sk = d.skill;
     if (b.clanBoss && b.clanProtocol >= 3 && u.key === 'andoor') {
       const cfg = MB.CLAN_LICH, vortex = u.turns % cfg.vortexEvery === 0;
@@ -1030,7 +1032,7 @@
       ev.skill = { name: 'Ярость!', pose: 'attack', proj: d.proj, melee: d.melee, big: true, rage: true };
       for (let i = 0; i < 3; i++) {
         const hs = alive(b, 'hero'); if (!hs.length) break;
-        const t = hs[Math.floor(b.rng() * hs.length)];
+        const t = pick(hs);
         ev.targets.push(t.id); res.push(strike(b, u, t, MB.EVENT.rageMult, {}));
       }
       endTurn(b, u); ev.self = snap(u); checkEnd(b);
@@ -1052,7 +1054,7 @@
       heroes.forEach(t => res.push(strike(b, u, t, d.aoe, { special: true })));
     } else {
       let ts = [pick()];
-      if (d.multi && heroes.length > 1) { let t2; do { t2 = pick(); } while (t2 === ts[0]); ts.push(t2); }
+      if (d.multi && heroes.length > 1) { const pool = visible(heroes); if (pool.length === heroes.length) { let t2; do { t2 = pick(); } while (t2 === ts[0]); ts.push(t2); } else { const others = pool.filter(t => t !== ts[0]); if (others.length) ts.push(pick(others)); } }
       ev.targets = ts.map(t => t.id);
       ts.forEach(t => {
         let st = null;
