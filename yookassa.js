@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const store = require('./store');
 const db = require('./supabase');
 const { CATALOG } = require('./pay');
+const notify = require('./purchase-notifications');
 const { httpError } = store;
 const configured = () => db.enabled && !!process.env.YOOKASSA_SHOP_ID && !!process.env.YOOKASSA_SECRET_KEY;
 const enabled = () => process.env.YOOKASSA_ENABLED === 'true' && configured();
@@ -62,6 +63,11 @@ async function verify(paymentId, refundId) {
   }
   const status=p.status==='succeeded' && p.paid===true?'paid_verified':p.status==='canceled'?'canceled':'pending';
   const result = await db.rpc('yookassa_record_verified',{order_id:id,payment_id:p.id,payment_status:status,refund_data:refund});
+  // Only a new, non-test, verified paid transaction, not a refund or historical delivered order.
+  if (!refundId && p.test===false && status==='paid_verified' && o.status!=='delivered' && result.status==='paid_verified') {
+    try { await notify.enqueue('yookassa',p.id,o.playerId,o.productId,p.amount.value,'RUB'); }
+    catch { console.warn('[telegram-purchases] YooKassa enqueue failed'); }
+  }
   if (enabled() && process.env.YOOKASSA_DELIVERY_ENABLED === 'true' && result.status === 'paid_verified') return db.rpc('yookassa_deliver',{order_id:id});
   return result;
 }

@@ -14,6 +14,7 @@ const pay = require('./pay');
 const pkb = require('./pkb');
 const vk = require('./vk');
 const ya = require('./yandex-games');
+const notify = require('./purchase-notifications');
 
 const PORT = process.env.PORT || 3000;
 const ANALYTICS_KEY = process.env.ANALYTICS_KEY || '';
@@ -432,6 +433,19 @@ route('POST', /^\/auth\/pikabu$/, async c => {
   await store.forceBindKey(id, key);
   console.info('[pkb-auth] verified');
   return { ok: true, playerId: id, key };
+});
+
+/* --- Verified Pikabu purchase receipts: notifications only, no game rewards. --- */
+route('POST', /^\/pikabu\/purchase-notify$/, async c => {
+  const b=await c.json(8192);
+  if (!await notify.fromPikabu(b.signedData)) throw httpError(403,'invalid_purchase_receipt');
+  return {ok:true};
+});
+route('POST', /^\/admin\/telegram-test$/, async c => {
+  if (!ANALYTICS_KEY || !keyOk(c.req.headers['x-api-key'],ANALYTICS_KEY)) throw httpError(403,'forbidden');
+  if (!notify.configured()) throw httpError(503,'telegram_not_configured');
+  await notify.test();
+  return {ok:true};
 });
 
 /* --- Yandex Games: separate signed authentication and receipt routes --- */
@@ -941,6 +955,7 @@ server.listen(PORT, () => {
   if (!process.env.SUPABASE_URL || !(process.env.SUPABASE_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY)) console.warn('[warn] SUPABASE_URL/SUPABASE_KEY не заданы — данные пишутся в локальный файл и ПРОПАДУТ при деплое на Render.');
   if (!ANALYTICS_KEY) console.warn('[warn] ANALYTICS_KEY не задан — GET /analytics открыт всем.');
   store.start().then(() => pay.load()).catch(e => console.error('[start]', e));
+  notify.start();
 });
 
 let stopping = false;

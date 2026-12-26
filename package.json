@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "test": "node test/smoke.js && node test/unit.js && node test/pay.js && node test/vk.js && node test/boss-v2.js && node test/lich-balance.js && node test/anti-cheat.js && node test/bans.js && node test/pets-core.js && node test/pets-api.js && node test/forge-api.js && node test/burn.js && node test/expedition.js && node test/expedition-api.js"
+    "test": "node test/smoke.js && node test/unit.js && node test/pay.js && node test/vk.js && node test/boss-v2.js && node test/lich-balance.js && node test/anti-cheat.js && node test/bans.js && node test/pets-core.js && node test/pets-api.js && node test/forge-api.js && node test/burn.js && node test/expedition.js && node test/expedition-api.js && node test/purchase-notifications.js"
   },
   "engines": {
     "node": ">=18"
